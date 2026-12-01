@@ -13,6 +13,18 @@ on:
         description: Sign and notarize macOS GUI (requires Apple secrets)
         type: boolean
         default: false
+      publish_release:
+        description: Publish validated build assets to GitHub Releases
+        type: boolean
+        default: false
+      release_tag:
+        description: Release tag; leave empty to generate one from the run number
+        type: string
+        default: ''
+      release_prerelease:
+        description: Mark the published release as a pre-release
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -359,6 +371,24 @@ jobs:
         env:
           BUILD_RESULTS: ${{ toJSON(needs) }}
         run: node .github/scripts/check-build-results.js
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare, build-result]
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.publish_release &&
+      needs.build-result.result == 'success'
+    permissions:
+      actions: read
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      build_run_id: ${{ github.run_id }}
+      version: ${{ inputs.release_tag != '' && inputs.release_tag || format('v2.7.0-custom-{0}', github.run_number) }}
+      make_latest: ${{ !inputs.release_prerelease }}
+      publish: true
+      prerelease: ${{ inputs.release_prerelease }}
 
   cleanup:
     name: Remove older main build artifacts

@@ -17,6 +17,34 @@ on:
         type: boolean
         default: true
         required: true
+      publish:
+        description: 'Publish immediately instead of creating a draft'
+        type: boolean
+        default: false
+        required: true
+      prerelease:
+        description: 'Mark this release as a pre-release'
+        type: boolean
+        default: false
+        required: true
+
+  workflow_call:
+    inputs:
+      build_run_id:
+        type: number
+        required: true
+      version:
+        type: string
+        required: true
+      make_latest:
+        type: boolean
+        required: true
+      publish:
+        type: boolean
+        required: true
+      prerelease:
+        type: boolean
+        required: true
 
 permissions:
   actions: read
@@ -66,13 +94,14 @@ jobs:
               artifacts: JSON.parse(process.env.ARTIFACT_METADATA),
             });
 
-      - name: Create draft release
+      - name: Create release
         uses: softprops/action-gh-release@v2
         with:
           name: ${{ inputs.version }}
           tag_name: ${{ inputs.version }}
           target_commitish: ${{ steps.build.outputs.build_sha }}
-          draft: true
+          draft: ${{ !inputs.publish }}
+          prerelease: ${{ inputs.prerelease }}
           make_latest: ${{ inputs.make_latest && 'true' || 'false' }}
           fail_on_unmatched_files: true
           files: release_assets/*
