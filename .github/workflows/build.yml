@@ -16,7 +16,7 @@ on:
       publish_release:
         description: Publish validated build assets to GitHub Releases
         type: boolean
-        default: false
+        default: true
       release_tag:
         description: Release tag; leave empty to generate one from the run number
         type: string
