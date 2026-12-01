@@ -198,7 +198,7 @@ jobs:
   gui:
     name: GUI (${{ matrix.name }})
     needs: [prepare, frontend]
-    if: needs.prepare.outputs.full == 'true'
+    if: needs.prepare.outputs.gui == 'true'
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -301,7 +301,7 @@ jobs:
   android:
     name: Android (${{ matrix.arch }})
     needs: [prepare, frontend]
-    if: needs.prepare.outputs.full == 'true'
+    if: needs.prepare.outputs.android == 'true'
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -341,19 +341,19 @@ jobs:
           shared-key: android-${{ matrix.arch }}-${{ needs.prepare.outputs.full }}
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Build APK using the shared GUI frontend
-        if: needs.prepare.outputs.full == 'true'
+        if: needs.prepare.outputs.android == 'true'
         run: >-
           pnpm --dir easytier-gui tauri android build --ci --apk --target "$ARCH"
           --split-per-abi --config ../.github/tauri-ci.json
       - name: Prepare the single ARM64 APK
         id: package
-        if: needs.prepare.outputs.full == 'true'
+        if: needs.prepare.outputs.android == 'true'
         run: |
           mkdir -p artifacts
           cp easytier-gui/src-tauri/gen/android/app/build/outputs/apk/*/release/*.apk artifacts/
           node .github/scripts/package-build.js --single-native "easytier-mobile-android-$ARCH.apk" artifacts dist "$GITHUB_SHA"
       - uses: actions/upload-artifact@v7
-        if: needs.prepare.outputs.full == 'true'
+        if: needs.prepare.outputs.android == 'true'
         with:
           path: ${{ steps.package.outputs.path }}
           archive: false
