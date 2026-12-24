@@ -51,51 +51,6 @@ pub(crate) fn diag_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("ET_PARALLEL_DIAG").is_ok_and(|v| v != "0"))
 }
 
-/// Silent-drop counters, for ET_PARALLEL_DIAG logging: striped envelopes are
-/// dropped without a trace on several paths, and a wedge only shows them.
-#[derive(Default)]
-pub(crate) struct DropCounters(pub(crate) [AtomicUsize; 8]);
-pub(crate) mod drops {
-    use std::sync::atomic::Ordering;
-
-    pub(crate) const EPOCH: usize = 0;
-    pub(crate) const BAD: usize = 1;
-    pub(crate) const DUP: usize = 2;
-    pub(crate) const LATE: usize = 3;
-    pub(crate) const BUDGET: usize = 4;
-    pub(crate) const UNWRAP: usize = 5;
-    pub(crate) const LIMITER: usize = 6;
-    pub(crate) const PROXY: usize = 7;
-    /// Process-global so every path can count without plumbing a handle.
-    pub(crate) static COUNTERS: super::DropCounters = super::DropCounters([
-        std::sync::atomic::AtomicUsize::new(0),
-        std::sync::atomic::AtomicUsize::new(0),
-        std::sync::atomic::AtomicUsize::new(0),
-        std::sync::atomic::AtomicUsize::new(0),
-        std::sync::atomic::AtomicUsize::new(0),
-        std::sync::atomic::AtomicUsize::new(0),
-        std::sync::atomic::AtomicUsize::new(0),
-        std::sync::atomic::AtomicUsize::new(0),
-    ]);
-    pub(crate) fn bump(slot: usize) {
-        COUNTERS.0[slot].fetch_add(1, Ordering::Relaxed);
-    }
-    pub(crate) fn summary() -> String {
-        let c = &COUNTERS.0;
-        format!(
-            "epoch {} bad {} dup {} late {} budget {} unwrap {} limiter {} proxy {}",
-            c[EPOCH].load(Ordering::Relaxed),
-            c[BAD].load(Ordering::Relaxed),
-            c[DUP].load(Ordering::Relaxed),
-            c[LATE].load(Ordering::Relaxed),
-            c[BUDGET].load(Ordering::Relaxed),
-            c[UNWRAP].load(Ordering::Relaxed),
-            c[LIMITER].load(Ordering::Relaxed),
-            c[PROXY].load(Ordering::Relaxed),
-        )
-    }
-}
-
 pub(crate) fn tx_epoch(features: &[String]) -> Option<uuid::Uuid> {
     handshake(features).map(|(_, epoch)| epoch)
 }
@@ -855,26 +810,6 @@ impl ParallelReceiver {
             s.released
         )
     }
-    /// One line of live reorder state, for ET_PARALLEL_DIAG logging.
-    pub(crate) fn diag_summary(&self) -> String {
-        let mut out = self.diag_state();
-        out.push_str(" drops ");
-        out.push_str(&drops::summary());
-        out
-    }
-    fn diag_state(&self) -> String {
-        let s = self.state.lock();
-        format!(
-            "epoch {} low {} waiting {} ({} B) lanes {} pending {} gap_ms {}",
-            s.epoch.map_or("-".to_owned(), |e| e.to_string()),
-            s.window.low,
-            s.packets.len(),
-            s.bytes,
-            s.lanes.len(),
-            self.delivery.pending.load(Ordering::Relaxed),
-            self.gap_ms.load(Ordering::Relaxed)
-        )
-    }
     pub(crate) fn set_max_rtt_us(&self, rtt: u64) {
         self.gap_ms.store(
             (rtt.saturating_mul(3) / 1000).clamp(20, 250) as usize,
@@ -952,7 +887,6 @@ impl ParallelReceiver {
             if s.epoch != Some(epoch) {
                 let Some(position) = s.authorized.iter().position(|allowed| *allowed == epoch)
                 else {
-                    drops::bump(drops::EPOCH);
                     #[cfg(test)]
                     {
                         *s.released.entry("drop-epoch").or_default() += 1;
@@ -967,7 +901,6 @@ impl ParallelReceiver {
                 || seq.saturating_sub(s.window.low) > MAX_SEQUENCE_GAP
                 || prev.is_some_and(|prev| prev >= seq)
             {
-                drops::bump(drops::BAD);
                 #[cfg(test)]
                 {
                     *s.released.entry("drop-bad").or_default() += 1;
@@ -988,9 +921,7 @@ impl ParallelReceiver {
             }
             let mut ready = Vec::new();
             if s.window.received(seq) {
-                drops::bump(drops::DUP);
             } else if s.window.settled(seq) {
-                drops::bump(drops::LATE);
             }
             #[cfg(test)]
             {
@@ -1050,7 +981,6 @@ impl ParallelReceiver {
                         );
                     }
                     _ => {
-                        drops::bump(drops::BUDGET);
                         #[cfg(test)]
                         {
                             *s.released.entry("drop-budget").or_default() += 1;

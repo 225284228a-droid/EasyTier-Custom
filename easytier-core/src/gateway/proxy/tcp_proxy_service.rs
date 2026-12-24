@@ -488,9 +488,6 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
         match action {
             TcpProxyPacketAction::Handled { new_syn: _ } => {}
             TcpProxyPacketAction::Drop => {
-                crate::peers::conn::parallel::drops::bump(
-                    crate::peers::conn::parallel::drops::PROXY,
-                );
                 return None;
             }
             TcpProxyPacketAction::Pass => return Some(packet),

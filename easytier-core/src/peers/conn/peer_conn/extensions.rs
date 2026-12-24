@@ -165,11 +165,6 @@ impl PeerConn {
     pub(crate) fn try_reserve_send(&self) -> Option<PacketPermit<'_>> {
         self.sink.try_reserve_packet()
     }
-
-    /// Free send-queue slots right now, for diagnostics.
-    pub(crate) fn tx_queue_free(&self) -> usize {
-        self.sink.free_capacity()
-    }
 }
 
 #[cfg(test)]
