@@ -192,7 +192,6 @@ tunnel_proto: Protocol
 sni: SNI Camouflage Hostname
 sni_placeholder: "Example: www.cloudflare.com"
 parallel_connections: Parallel connections
-parallel_connections_help: "1–16, default 1. Peers use the rounded average; either peer disabling concurrency or lacking support keeps one connection."
 disable_parallel_connections: Disable parallel connections
 disable_parallel_connections_help: "Use one connection while retaining the configured count. Disabling on either peer takes effect."
 enable_udp_fec: UDP forward error correction
@@ -202,11 +201,9 @@ enable_udp_fec_kcp_help: "When UDP FEC is active, also protect KCP proxy packets
 enable_udp_fec_quic: Include QUIC proxy traffic in FEC
 enable_udp_fec_quic_help: "When UDP FEC is active, also protect QUIC proxy packets on UDP connections."
 http3_streams: HTTP3 streams per tunnel
-http3_streams_help: "1–32, default 8. Flows are spread over this many reliable streams of one HTTP3 connection, each flow staying on one, so a lost packet only holds back the flows on its stream. The smaller end's value is used; 1 keeps everything on one stream."
 http3_fec_ratio: HTTP3 FEC redundancy (%)
 disable_http3_fec: Disable HTTP3 FEC
 disable_http3_fec_help: "FEC below HTTP3 tunnels is on by default and independent of UDP FEC; either end enabling it protects both directions. In adaptive mode a clean path sends no repairs, only an 8-byte trailer per datagram and a receive report every 50 ms."
-http3_fec_ratio_help: "Repair packets per 100 packets on HTTP3 tunnels while FEC is active, 1–100. 0 (default) follows the loss the peer measures: nothing on a clean path, more as loss rises."
 traffic_disguise: WSS / HTTP3 traffic style
 traffic_disguise_speedtest: Speed test
 traffic_disguise_video: Video

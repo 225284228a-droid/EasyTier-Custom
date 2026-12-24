@@ -195,7 +195,6 @@ tunnel_proto: 协议
 sni: SNI 伪装主机名
 sni_placeholder: 例如：www.cloudflare.com
 parallel_connections: 并行连接数
-parallel_connections_help: "范围 1–16，默认 1。双方取平均数四舍五入；任意一端禁用或对端不支持时使用单连接。"
 enable_udp_fec: UDP 前向纠错
 enable_udp_fec_help: "在 UDP 连接上直接恢复丢失的数据包，无需等待重传。任一端开启即双向生效，按固定比例发送修复包，会额外占用带宽。HTTP3 隧道的纠错由“禁用 HTTP3 前向纠错”单独控制。"
 enable_udp_fec_kcp: 纠错包含 KCP 代理流量
@@ -203,11 +202,9 @@ enable_udp_fec_kcp_help: "UDP 前向纠错生效时，同时保护 UDP 连接上
 enable_udp_fec_quic: 纠错包含 QUIC 代理流量
 enable_udp_fec_quic_help: "UDP 前向纠错生效时，同时保护 UDP 连接上的 QUIC 代理数据包。"
 http3_streams: HTTP3 隧道流数
-http3_streams_help: "范围 1–32，默认 8。不同连接按五元组分到一条 HTTP3 连接内的多条可靠流上，同一连接始终在同一条流上，丢包只会阻塞同一条流上的连接。两端取较小值；1 表示全部走一条流。"
 http3_fec_ratio: HTTP3 纠错冗余比例 (%)
 disable_http3_fec: 禁用 HTTP3 前向纠错
 disable_http3_fec_help: "HTTP3 隧道底层的前向纠错默认开启，与 UDP 前向纠错开关无关，任一端开启即双向生效。自适应模式下线路干净时不发修复包，只多出每个数据报 8 字节的校验尾和每 50 毫秒一次的接收报告。"
-http3_fec_ratio_help: "纠错生效时 HTTP3 隧道每 100 个数据包附加的修复包数，范围 1–100。0（默认）按对端实测的丢包率自适应：线路干净时不发修复包，丢包越多冗余越高。"
 disable_parallel_connections: 禁用多连接并发
 disable_parallel_connections_help: "使用单连接传输，保留已填写的并行连接数；任意一端禁用即生效。"
 traffic_disguise: WSS / HTTP3 流量风格
