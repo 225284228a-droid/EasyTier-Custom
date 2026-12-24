@@ -644,8 +644,6 @@ struct ReorderState {
     waiting_on: BTreeMap<u64, u64>,
     bytes: usize,
     lanes: HashMap<uuid::Uuid, Lane>,
-    /// Delivery tickets issued so far; batches are delivered in ticket order.
-    issued: u64,
     /// Why waiting packets were handed on early, for tests.
     #[cfg(test)]
     released: BTreeMap<&'static str, u64>,
@@ -764,19 +762,6 @@ impl Drop for ReorderState {
     }
 }
 
-#[derive(Default)]
-struct DeliveryTurns {
-    served: u64,
-    /// Tickets whose holder was cancelled before its turn.
-    abandoned: BTreeSet<u64>,
-    /// When the latest batch that had to wait for the upper layer finished.
-    /// A lane blocked behind such a delivery could not read its next packet,
-    /// so that time does not count towards a gap. Batches that went straight
-    /// through do not count: on a busy pool one finishes every moment, and a
-    /// packet waiting for a lost predecessor would never expire.
-    last_blocked: Option<Instant>,
-}
-
 #[cfg(test)]
 thread_local! {
     static RELEASE_REASON: std::cell::Cell<&'static str> = const { std::cell::Cell::new("?") };
@@ -791,51 +776,67 @@ fn release_reason(_: &'static str) {}
 /// A batch slower than this waited for the upper layer to make room.
 const BLOCKED_DELIVERY: Duration = Duration::from_millis(2);
 
-/// Completes a delivery ticket when dropped, including when the receiving
-/// task is cancelled, so a closed connection cannot stall later batches.
-struct Turn<'a> {
-    receiver: &'a ParallelReceiver,
-    ticket: u64,
-}
-impl Drop for Turn<'_> {
-    fn drop(&mut self) {
-        {
-            let mut turns = self.receiver.turns.lock();
-            if turns.served == self.ticket {
-                turns.served += 1;
-                loop {
-                    let served = turns.served;
-                    if !turns.abandoned.remove(&served) {
-                        break;
-                    }
-                    turns.served += 1;
-                }
-            } else {
-                turns.abandoned.insert(self.ticket);
-            }
-        }
-        self.receiver.turn_changed.notify_waiters();
-    }
+/// Counts batches queued for the delivery worker and records when a batch
+/// waited for the upper layer, so a gap delay can account for a lane blocked
+/// behind it.
+#[derive(Default)]
+struct DeliveryState {
+    pending: AtomicUsize,
+    last_blocked: Mutex<Option<Instant>>,
+    /// Set while the worker is sending one batch; a long in-flight send is
+    /// backpressure from the upper layer, not an ordinary queued batch.
+    in_flight_since: Mutex<Option<Instant>>,
 }
 
 pub(crate) struct ParallelReceiver {
     state: Mutex<ReorderState>,
-    turns: Mutex<DeliveryTurns>,
-    turn_changed: tokio::sync::Notify,
+    /// Serializes batch submission with `flush_expired`, so the bounded
+    /// delivery channel receives batches in state-processing order.
+    delivery_order: tokio::sync::Mutex<()>,
+    delivery: Arc<DeliveryState>,
+    delivery_tx: tokio::sync::mpsc::Sender<Vec<Buffered>>,
     /// Signalled when a gap starts buffering packets; flushing has nothing to
     /// do while the buffer is empty.
     buffered: tokio::sync::Notify,
-    sender: PacketRecvChan,
     gap_ms: AtomicUsize,
 }
 impl ParallelReceiver {
     pub(crate) fn new(sender: PacketRecvChan) -> Arc<Self> {
+        let (delivery_tx, mut delivery_rx) = tokio::sync::mpsc::channel::<Vec<Buffered>>(2);
+        let delivery = Arc::new(DeliveryState::default());
+        let worker_delivery = delivery.clone();
+        // One receiver-owned delivery worker replaces per-batch ticket
+        // handshakes. The bounded channel keeps the upper-layer backpressure
+        // that the waiting ticket holders used to provide.
+        tokio::spawn(async move {
+            while let Some(mut packets) = delivery_rx.recv().await {
+                let started = Instant::now();
+                *worker_delivery.in_flight_since.lock() = Some(started);
+                for packet in &mut packets {
+                    if send_peer_packet_to_chan(
+                        &sender,
+                        packet.packet.take().unwrap(),
+                        packet.ingress,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+                if started.elapsed() >= BLOCKED_DELIVERY {
+                    *worker_delivery.last_blocked.lock() = Some(Instant::now());
+                }
+                *worker_delivery.in_flight_since.lock() = None;
+                worker_delivery.pending.fetch_sub(1, Ordering::AcqRel);
+            }
+        });
         Arc::new(Self {
             state: Mutex::new(ReorderState::default()),
-            turns: Mutex::new(DeliveryTurns::default()),
-            turn_changed: tokio::sync::Notify::new(),
+            delivery_order: tokio::sync::Mutex::new(()),
+            delivery,
+            delivery_tx,
             buffered: tokio::sync::Notify::new(),
-            sender,
             gap_ms: AtomicUsize::new(20),
         })
     }
@@ -863,16 +864,14 @@ impl ParallelReceiver {
     }
     fn diag_state(&self) -> String {
         let s = self.state.lock();
-        let turns = self.turns.lock();
         format!(
-            "epoch {} low {} waiting {} ({} B) lanes {} issued {} served {} gap_ms {}",
+            "epoch {} low {} waiting {} ({} B) lanes {} pending {} gap_ms {}",
             s.epoch.map_or("-".to_owned(), |e| e.to_string()),
             s.window.low,
             s.packets.len(),
             s.bytes,
             s.lanes.len(),
-            s.issued,
-            turns.served,
+            self.delivery.pending.load(Ordering::Relaxed),
             self.gap_ms.load(Ordering::Relaxed)
         )
     }
@@ -915,32 +914,19 @@ impl ParallelReceiver {
             }
         }
     }
-    /// Delivers a drained batch after every earlier batch. Only batches with
-    /// deliverable packets wait here; buffering never waits for delivery.
-    async fn deliver(&self, ticket: u64, packets: Vec<Buffered>) {
-        let _turn = Turn {
-            receiver: self,
-            ticket,
+    /// Sends one batch to the receiver-owned delivery worker. The caller
+    /// holds `delivery_order`, so batches enter the bounded channel in the
+    /// same order the reorder state produced them. A reserved slot is counted
+    /// as pending only after it exists, so cancellation cannot leak a count.
+    async fn send_batch(&self, packets: Vec<Buffered>) {
+        if packets.is_empty() {
+            return;
+        }
+        let Ok(permit) = self.delivery_tx.reserve().await else {
+            return;
         };
-        loop {
-            let notified = self.turn_changed.notified();
-            if self.turns.lock().served == ticket {
-                break;
-            }
-            notified.await;
-        }
-        let started = Instant::now();
-        for mut p in packets {
-            if send_peer_packet_to_chan(&self.sender, p.packet.take().unwrap(), p.ingress)
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-        if started.elapsed() >= BLOCKED_DELIVERY {
-            self.turns.lock().last_blocked = Some(Instant::now());
-        }
+        self.delivery.pending.fetch_add(1, Ordering::AcqRel);
+        permit.send(packets);
     }
     /// Waits until packets are buffered behind a gap.
     pub(crate) async fn wait_buffered(&self) {
@@ -952,14 +938,6 @@ impl ParallelReceiver {
             notified.await;
         }
     }
-    fn issue(state: &mut ReorderState, ready: Vec<Buffered>) -> Option<(u64, Vec<Buffered>)> {
-        if ready.is_empty() {
-            return None;
-        }
-        let ticket = state.issued;
-        state.issued += 1;
-        Some((ticket, ready))
-    }
     pub(crate) async fn receive(
         &self,
         epoch: uuid::Uuid,
@@ -968,6 +946,7 @@ impl ParallelReceiver {
         packet: ZCPacket,
         ingress: PeerPacketIngress,
     ) {
+        let _order = self.delivery_order.lock().await;
         let (batch, started_buffering) = {
             let mut s = self.state.lock();
             if s.epoch != Some(epoch) {
@@ -1080,19 +1059,15 @@ impl ParallelReceiver {
                 }
             }
             ready.extend(s.skip_lost(now));
-            (
-                Self::issue(&mut s, ready),
-                was_empty && !s.packets.is_empty(),
-            )
+            (ready, was_empty && !s.packets.is_empty())
         };
         if started_buffering {
             self.buffered.notify_waiters();
         }
-        if let Some((ticket, packets)) = batch {
-            self.deliver(ticket, packets).await;
-        }
+        self.send_batch(batch).await;
     }
     pub(crate) async fn flush_expired(&self) {
+        let _order = self.delivery_order.lock().await;
         let batch = {
             let mut s = self.state.lock();
             let now = Instant::now();
@@ -1104,10 +1079,10 @@ impl ParallelReceiver {
             } else {
                 gap
             };
-            let delivering = {
-                let turns = self.turns.lock();
-                turns.served != s.issued || turns.last_blocked.is_some_and(|t| t.elapsed() < gap)
-            };
+            let last_blocked = *self.delivery.last_blocked.lock();
+            let in_flight_since = *self.delivery.in_flight_since.lock();
+            let delivering = last_blocked.is_some_and(|t| t.elapsed() < gap)
+                || in_flight_since.is_some_and(|t| t.elapsed() >= gap);
             // Delivery may postpone a gap, never hold it forever: past this
             // a waiting packet goes on even while batches keep flowing.
             let limit = if delivering { gap + LANE_IDLE } else { gap };
@@ -1123,11 +1098,9 @@ impl ParallelReceiver {
             for seq in expired {
                 s.release(seq, &mut ready);
             }
-            Self::issue(&mut s, ready)
+            ready
         };
-        if let Some((ticket, packets)) = batch {
-            self.deliver(ticket, packets).await;
-        }
+        self.send_batch(batch).await;
     }
 }
 
@@ -1528,41 +1501,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cancelled_delivery_does_not_stall_later_batches() {
-        let (tx, mut rx) = crate::peers::create_packet_recv_chan();
-        let receiver = ParallelReceiver::new(tx);
-        let packet = |payload: &[u8]| {
-            let bytes = payload.len();
-            assert!(reserve_budget(&BUFFERED_BYTES, bytes, GLOBAL_MAX_BYTES));
-            Buffered {
-                packet: Some(ZCPacket::new_with_payload(payload)),
-                ingress: lane_ingress(uuid::Uuid::nil()),
-                bytes,
-                arrived: Instant::now(),
-            }
-        };
-        let waiting = receiver.deliver(2, vec![packet(b"two")]);
-        tokio::pin!(waiting);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(5), &mut waiting)
-                .await
-                .is_err(),
-            "ticket 2 waits for 0 and 1"
-        );
-        // Ticket 1 is cancelled before its turn, then 0 is delivered.
-        drop(Turn {
-            receiver: &receiver,
-            ticket: 1,
-        });
-        receiver.deliver(0, vec![packet(b"zero")]).await;
-        tokio::time::timeout(Duration::from_secs(1), waiting)
-            .await
-            .expect("an abandoned ticket is skipped");
-        assert_eq!(rx.recv().await.unwrap().payload(), b"zero");
-        assert_eq!(rx.recv().await.unwrap().payload(), b"two");
-    }
-
-    #[tokio::test]
     async fn a_gap_behind_ordered_lanes_waits_until_its_lane_is_gone() {
         let (tx, mut rx) = crate::peers::create_packet_recv_chan();
         let receiver = ParallelReceiver::new(tx);
@@ -1690,6 +1628,16 @@ mod tests {
             while rx.0.try_recv().is_ok() {
                 delivered += 1;
             }
+        }
+        // Delivery is owned by the receiver's worker, so let the final queued
+        // batches drain before counting the window wrap.
+        while delivered < total {
+            let envelope = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("delivery worker stalled")
+                .expect("delivery channel closed");
+            drop(envelope);
+            delivered += 1;
         }
         assert_eq!(
             delivered, total,
