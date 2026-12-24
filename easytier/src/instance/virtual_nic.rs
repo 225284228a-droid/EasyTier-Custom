@@ -1668,6 +1668,7 @@ impl NicCtx {
         Ok(())
     }
 
+    #[allow(dead_code)]
     #[cfg(any(mobile, test))]
     pub(crate) async fn mobile_tun_claims(
         global_ctx: &ArcGlobalCtx,
@@ -1714,6 +1715,7 @@ impl NicCtx {
         }
     }
 
+    #[allow(dead_code)]
     #[cfg(any(mobile, test))]
     async fn apply_mobile_tun_claims(
         &self,
@@ -1725,6 +1727,7 @@ impl NicCtx {
         member.replace_claims(claims).await
     }
 
+    #[allow(dead_code)]
     #[cfg(test)]
     async fn configure_mobile_tun(&mut self) -> Result<(), Error> {
         let claims = Self::mobile_tun_claims(&self.global_ctx, &self.packet_plane).await;

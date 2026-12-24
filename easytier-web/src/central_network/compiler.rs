@@ -144,7 +144,7 @@ pub fn compile_with_acl(
                 .map(|subnet| i32::from(subnet.prefix))
                 .or(Some(24));
 
-            let mut base_config = NetworkConfig {
+            let base_config = NetworkConfig {
                 dhcp: Some(address.is_none()),
                 virtual_ipv4: address.map(|address| address.to_string()),
                 network_length,

@@ -726,6 +726,7 @@ pub(crate) mod tests {
         (bps as usize, metered)
     }
 
+    #[allow(dead_code)]
     pub async fn wait_for_condition<F, FRet>(condition: F, timeout: std::time::Duration)
     where
         F: FnMut() -> FRet + Send,
@@ -735,6 +736,7 @@ pub(crate) mod tests {
     }
 
     /// Like [`wait_for_condition`], but the panic names the gate that timed out.
+    #[allow(dead_code)]
     pub async fn wait_for_condition_named<F, FRet>(
         mut condition: F,
         timeout: std::time::Duration,

@@ -90,6 +90,7 @@ pub(crate) fn udp_candidates<H: VirtualUdpSocketFactory>(
 /// Races complete UDP connection attempts, including protocol-specific setup.
 /// The completion callback runs inside the race, so a candidate whose protocol
 /// upgrade is slow or fails cannot discard another viable candidate.
+#[allow(dead_code)]
 pub(crate) async fn connect_udp_with<H, C, F, T>(
     host: Arc<H>,
     remote_addr: SocketAddr,
@@ -103,7 +104,7 @@ where
     C: Fn(ConnectedUdpSession) -> F + Clone + Send,
     F: Future<Output = anyhow::Result<T>> + Send,
 {
-    let mut futures = FuturesUnordered::new();
+    let futures = FuturesUnordered::new();
     for candidate in udp_candidates(host, remote_addr, bind_addrs, default_bind, mode) {
         let completion = completion.clone();
         futures.push(async move {

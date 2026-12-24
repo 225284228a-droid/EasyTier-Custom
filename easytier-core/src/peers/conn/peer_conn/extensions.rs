@@ -4,12 +4,9 @@ use std::sync::Arc;
 
 use super::super::{cleanup_policy::CleanupPolicyPair, parallel};
 use super::{PeerConn, PeerConnectionOrigin};
-use crate::{
-    packet::ZCPacket,
-    tunnel::{
-        TunnelError,
-        mpsc::{PacketPermit, ReservedPacketPermit},
-    },
+use crate::tunnel::{
+    TunnelError,
+    mpsc::{PacketPermit, ReservedPacketPermit},
 };
 
 impl PeerConn {

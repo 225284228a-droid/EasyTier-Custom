@@ -15,6 +15,7 @@
   - 本机默认 2 MB libtest 线程栈会让 `direct_connect_loop_dials_preferred_transport_before_failed_fallback` 栈溢出；该测试单独运行时 4 MB 及以上栈可通过。这是调试构建/Windows 测试线程的栈限制，不涉及断言放宽。
   - `a_busy_pool_delivers_every_flow_both_ways` 是带 7 ms 人工限速的吞吐压力测试；`--test-threads=4` 并发跑全量时曾出现丢包（收到 4062 而期望 4037），单独运行和 `--test-threads=1` 串行全量均通过。保留为已知的测试资源竞争敏感性。
 - Go：`easytier-go/script/generate-proto.sh` 成功；`go test ./...` **全部通过**。
+- GitHub Actions 首轮（推送 `9e1ff04c`）：`Regenerate Go artifacts` **成功**并自动推送 `c80109d4`，重新生成 `easytier_core.wasm` 与 provenance；`Frontend unit tests and backend test resources`、`JavaScript Hosts build and tests`、`Go tests` 通过。首轮 `Rust lint`（6 个 clippy 错误）、`Rust unit tests`（GUI `WEB_CLIENT` 清理编译错误）与 `ohos`（`run_web_client` 缺少新 `state_store` 参数）的失败均已在后续修复提交中处理。
 - Web 前端：`frontend-lib` 与 `frontend` 的 protobuf TS 绑定由 `node easytier-web/frontend-lib/scripts/codegen-proto.mjs` 重新生成（生成目录被忽略）；`frontend-lib` vitest 20 files / 182 tests **通过**，`frontend` vitest 16 files / 233 tests **通过**。
 
 ### 合并中修复的适配问题
@@ -22,11 +23,12 @@
 - `FlowHash` 迁移遗漏：`tunnel/flow_lanes.rs` 改用 `flow_hash` / `parse_flow_hash`。
 - 合入后测试适配：`PortForwardConfig` 的 `rule`/`comment` 结构、noise/普通握手 `encrypted-root-v1` 广告差异、direct 调度测试的 ring 模拟隧道识别、`OverlayRing` 穷举。
 - GUI 源码：移除 `easytier-gui/src-tauri/src/lib.rs` 在 `import_derp_map` 之后多出的一个 `}`（`cargo fmt --all` 解析时检出）；`cargo fmt --all -- --check` 现已通过。
+- CI 首轮修复：修正 clippy 的未使用 import/mut、`dead_code` 与 `never_loop`；`easytier-gui` 的 Linux 清理改为适配 `WEB_CLIENT: RwLock<Vec<WebClient>>`；OHOS 两个 `run_web_client` 调用补入 `Arc<InstanceStateStore>`；移除 web compiler 未使用的 `mut`。
 - 自定义并行发送在官方有界队列与队列延迟过期下的适配：并行池/并行成员发送等待容量而非立即 `BufferFull`，并为这些连接关闭队列延迟过期；普通/官方连接及 gateway/VPN portal 仍保持上游背压与过期策略。
 
 ### 未在本轮验证/仍需注意
 
-- **WASM 产物未重新生成**：`easytier-go/internal/artifact/easytier_core.wasm` 和 `provenance.go` 仍是合入时上游带来的占位产物（provenance `469614084533781d4352668042a31594718f604a`），不是当前定制二进制的重新构建结果。合并后应运行 `go generate ./internal/artifact` 或 `Regenerate Go artifacts` 工作流刷新并提交。
+- **WASM 产物**：首轮 CI 的 `Regenerate Go artifacts` 已成功并推送 `c80109d4`（已 fast-forward 到本地 `main`），`easytier-go/internal/artifact/easytier_core.wasm` 与 `provenance.go` 已刷新为当前核心的重新构建结果；若后续修复提交再次改动核心输入，该工作流会继续生成并推送对应产物。
 - 未运行：`cargo test -p easytier-web`、完整 `cargo test -p easytier`、Tauri GUI 检查/桌面构建、`vue-tsc` 与前端生产构建、浏览器 dashboard/central E2E、真实 Windows TUN/Wintun 运行测试、真实自定义节点互通与官方节点互通测试。
 - `cargo fmt --all` 已在本轮收尾时执行以统一格式；未运行 clippy。
 

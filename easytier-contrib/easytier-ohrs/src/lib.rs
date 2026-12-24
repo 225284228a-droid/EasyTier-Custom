@@ -44,6 +44,7 @@ use easytier::proto::api::manage::{NetworkConfig, NetworkingMethod};
 use easytier::web_client::{WebClient, WebClientHooks, run_web_client};
 use easytier_core::config::api_input::NetworkConfigExt;
 use easytier_core::instance::manager::ConfigFileControl;
+use easytier_core::management::InstanceStateStore;
 #[cfg(not(test))]
 use napi_derive_ohos::napi;
 use napi_types::{ConfigFieldMapping, KeyValuePair, SharedConfigLinkPayload};
@@ -209,6 +210,7 @@ fn run_config_server_instance(config_id: &str, config: &NetworkConfig) -> bool {
         secure_mode,
         INSTANCE_MANAGER.clone(),
         Some(hooks.clone()),
+        Arc::new(InstanceStateStore::in_memory()),
     ));
 
     let client = match client {
@@ -264,6 +266,7 @@ fn run_config_server_client(
         secure_mode,
         INSTANCE_MANAGER.clone(),
         Some(hooks.clone()),
+        Arc::new(InstanceStateStore::in_memory()),
     ));
 
     let client = match client {

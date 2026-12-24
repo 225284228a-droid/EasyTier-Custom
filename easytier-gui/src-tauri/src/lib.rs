@@ -126,7 +126,10 @@ static GUI_EXIT_READY: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 async fn stop_local_instances() -> anyhow::Result<()> {
     let manager = INSTANCE_MANAGER.write().await.take();
     drop(RPC_SERVER.lock().await.take());
-    drop(WEB_CLIENT.write().await.take());
+    let old_clients = std::mem::take(&mut *WEB_CLIENT.write().await);
+    for client in old_clients {
+        client.shutdown().await;
+    }
     if let Some(manager) = manager {
         let _mutation = manager.mutation_lock().lock_owned().await;
         let stopped = manager.retain_network_instances(&[]).await;

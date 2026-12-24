@@ -52,6 +52,7 @@ pub struct RuntimeUdpSocket {
 }
 
 impl RuntimeUdpSocket {
+    #[allow(dead_code)]
     #[cfg(test)]
     fn new(socket: Arc<UdpSocket>) -> Self {
         Self::new_with_context(socket, SocketContext::default())

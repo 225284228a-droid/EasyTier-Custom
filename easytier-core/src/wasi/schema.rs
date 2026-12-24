@@ -11,16 +11,19 @@ pub(crate) const WASI_CORE_INSTANCE_CONFIG_VERSION: u32 =
 #[cfg(all(target_os = "wasi", feature = "management"))]
 pub(crate) const WASI_WEB_CLIENT_CONFIG_VERSION: u32 = crate::wasi::abi::WEB_CLIENT_CONFIG_VERSION;
 
+#[allow(dead_code)]
 pub(crate) const WASI_CORE_INSTANCE_UPDATE_CONFIG_VERSION: u32 =
     crate::wasi::abi::CORE_INSTANCE_UPDATE_CONFIG_VERSION;
 
 /// Versioned dynamic environment update payload.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WasiCoreInstanceUpdateConfig {
     pub version: u32,
     pub environment: HostConnectorEnvironmentSnapshot,
 }
 
+#[allow(dead_code)]
 impl WasiCoreInstanceUpdateConfig {
     pub fn decode(payload: &[u8]) -> anyhow::Result<Self> {
         let update: Self = serde_json::from_slice(payload)?;

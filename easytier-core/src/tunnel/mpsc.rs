@@ -267,16 +267,14 @@ impl MpscTunnelSender {
         if let Ok(permit) = network.clone().try_acquire_owned() {
             return Ok(Some(permit));
         }
-        loop {
-            tokio::select! {
-                permit = base.clone().acquire_owned() => {
-                    if let Ok(permit) = permit { return Ok(Some(permit)); }
-                    return Err(TunnelError::Shutdown);
-                }
-                permit = network.clone().acquire_owned() => {
-                    if let Ok(permit) = permit { return Ok(Some(permit)); }
-                    return Err(TunnelError::Shutdown);
-                }
+        tokio::select! {
+            permit = base.clone().acquire_owned() => {
+                if let Ok(permit) = permit { return Ok(Some(permit)); }
+                Err(TunnelError::Shutdown)
+            }
+            permit = network.clone().acquire_owned() => {
+                if let Ok(permit) = permit { return Ok(Some(permit)); }
+                Err(TunnelError::Shutdown)
             }
         }
     }
