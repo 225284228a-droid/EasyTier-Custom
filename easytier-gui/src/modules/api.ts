@@ -15,6 +15,8 @@ export class GUIRemoteClient implements Api.RemoteClient {
         if (this.boundScope !== this.scope) throw new Error('Management connection changed');
     }
 
+    import_derp_map = backend.importDerpMap;
+
     private async targetCapabilities(): Promise<string[]> {
         const scope = this.scope;
         this.ensureScope();

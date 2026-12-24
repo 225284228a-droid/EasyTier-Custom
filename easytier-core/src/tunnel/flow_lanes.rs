@@ -14,14 +14,14 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use crate::packet::{PacketType, ZCPacket, flow::parse_flow_key};
+use crate::packet::{PacketType, ZCPacket, flow::parse_flow_hash};
 
 pub const MAX_LANES: usize = 32;
 
 /// Records the flow of an unencrypted data packet, as the send path does
 /// before a packet reaches its connection.
 pub fn mark_flow(packet: &mut ZCPacket) {
-    packet.flow_key = parse_flow_key(packet);
+    packet.flow_hash = parse_flow_hash(packet);
 }
 
 /// The lane of `packet` on a tunnel with `lanes` streams.
@@ -41,7 +41,7 @@ pub fn lane_of(packet: &ZCPacket, lanes: usize) -> usize {
     ]
     .iter()
     .any(|candidate| *candidate as u8 == kind);
-    if flow_data && let Some(flow) = packet.flow_key {
+    if flow_data && let Some(flow) = packet.flow_hash {
         flow.hash(&mut hasher);
     } else if [
         PacketType::Data,
@@ -80,7 +80,7 @@ mod tests {
         bytes[22..24].copy_from_slice(&53u16.to_be_bytes());
         let mut packet = ZCPacket::new_with_payload(&bytes);
         packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
-        packet.flow_key = parse_flow_key(&packet);
+        packet.flow_hash = parse_flow_hash(&packet);
         packet
     }
 

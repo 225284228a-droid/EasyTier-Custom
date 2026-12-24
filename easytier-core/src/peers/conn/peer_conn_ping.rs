@@ -1,9 +1,10 @@
 use std::{
+    collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use rand::{Rng, thread_rng};
@@ -14,7 +15,7 @@ use tokio::{
 
 use crate::{
     config::PeerId,
-    foundation::time::{Interval, interval, timeout},
+    foundation::time::{Instant, Interval, interval, timeout},
     packet::{PacketType, ZCPacket},
     peers::{conn::peer_conn_liveness::PeerConnLiveness, context::ArcPeerContext, error::Error},
     tunnel::{
@@ -30,6 +31,46 @@ const PING_ROUND_TRIP_TIMEOUT: Duration = Duration::from_secs(2);
 enum PingResponse {
     Pong(u128),
     LivenessEcho,
+}
+
+const QUEUE_RTT_WINDOW: Duration = Duration::from_secs(5 * 60);
+const QUEUE_RTT_MULTIPLIER: u32 = 2;
+const MIN_QUEUE_DELAY_US: u32 = 50_000;
+
+#[derive(Default)]
+struct QueueDelayEstimate {
+    samples: VecDeque<(Instant, u32)>,
+    baseline_us: Option<u32>,
+}
+
+impl QueueDelayEstimate {
+    fn record(&mut self, now: Instant, rtt_us: u32) -> u32 {
+        while self
+            .samples
+            .front()
+            .is_some_and(|(time, _)| now.duration_since(*time) >= QUEUE_RTT_WINDOW)
+        {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((now, rtt_us));
+
+        let minimum_us = self
+            .samples
+            .iter()
+            .map(|(_, sample)| *sample)
+            .min()
+            .unwrap();
+        let baseline_us = match self.baseline_us {
+            Some(previous) if minimum_us > previous => {
+                previous + (minimum_us - previous).div_ceil(8)
+            }
+            _ => minimum_us,
+        };
+        self.baseline_us = Some(baseline_us);
+        baseline_us
+            .saturating_mul(QUEUE_RTT_MULTIPLIER)
+            .max(MIN_QUEUE_DELAY_US)
+    }
 }
 
 struct PingIntervalController {
@@ -305,6 +346,7 @@ impl PeerConnPinger {
         });
 
         let mut req_seq = 0u32;
+        let mut queue_delay_estimate = QueueDelayEstimate::default();
         while trigger_receiver.recv().await.is_some() {
             tracing::debug!(
                 "pingpong controller send pingpong task, seq: {}, node_id: {}",
@@ -325,7 +367,10 @@ impl PeerConnPinger {
                 // A liveness echo proves reachability, not prompt delivery of a
                 // queued packet. Only a matching Pong supplies an RTT sample.
                 if let PingResponse::Pong(lat) = response {
-                    self.latency_stats.record_latency(*lat as u32);
+                    let rtt_us = *lat as u32;
+                    self.latency_stats.record_latency(rtt_us);
+                    let max_delay_us = queue_delay_estimate.record(Instant::now(), rtt_us);
+                    self.sink.set_max_queue_delay_us(max_delay_us);
                 }
                 if let Some(token) = liveness_token {
                     self.liveness.finish_probe(token);
@@ -495,7 +540,7 @@ mod tests {
     #[cfg(not(target_os = "wasi"))]
     #[tokio::test(start_paused = true)]
     async fn blocked_ping_enqueue_times_out_instead_of_stalling_liveness() {
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let (sender, mut receiver) = crate::tunnel::mpsc::test_channel(1);
         let (ctrl_sender, _) = broadcast::channel(16);
         let mut responses = ctrl_sender.subscribe();
         sender
@@ -505,7 +550,7 @@ mod tests {
         let pinger = PeerConnPinger::new(
             1,
             2,
-            MpscTunnelSender::from_sender(sender),
+            sender,
             ctrl_sender,
             Arc::new(WindowLatency::new(15)),
             Arc::new(AtomicU32::new(0)),
@@ -523,8 +568,24 @@ mod tests {
             Err(Error::WaitRespError(message))
                 if message == "ping enqueue or response timeout"
         ));
-        assert_eq!(receiver.recv().await.unwrap().payload(), b"queued");
+        assert_eq!(receiver.recv().await.unwrap().packet.payload(), b"queued");
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn queue_delay_uses_recent_minimum_and_adapts_upward_gradually() {
+        let start = Instant::now();
+        let mut estimate = QueueDelayEstimate::default();
+        assert_eq!(estimate.record(start, 90_000), 180_000);
+        assert_eq!(
+            estimate.record(start + Duration::from_secs(1), 400_000),
+            180_000
+        );
+        assert_eq!(estimate.record(start + QUEUE_RTT_WINDOW, 400_000), 257_500);
+        assert_eq!(
+            estimate.record(start + QUEUE_RTT_WINDOW + Duration::from_secs(1), 10_000),
+            MIN_QUEUE_DELAY_US
+        );
     }
 
     #[tokio::test]

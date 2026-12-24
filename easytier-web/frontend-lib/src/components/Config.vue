@@ -15,6 +15,7 @@ import {
 import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AclManager from './acl/AclManager.vue'
+import type { DerpMapApi } from '../modules/api'
 import UrlListInput from './UrlListInput.vue'
 import { configFieldSupported, HTTP3_CAPABILITY } from '../modules/capabilities'
 import { p2pDisguiseMode, setP2pDisguiseMode, type P2pDisguiseMode } from '../modules/p2pDisguise'
@@ -23,6 +24,7 @@ import { isValidHostIp } from '../modules/ip'
 import type { VpnPortalClientConfig } from '../types/network'
 
 const props = defineProps<{
+  derpMapApi?: DerpMapApi
   actionLabel?: string
   configInvalid?: boolean
   hostname?: string
@@ -101,13 +103,14 @@ const allProtos: { [proto: string]: number } = {
   quic: 11012,
   faketcp: 11013,
   http3: 11014,
+  derp: 443,
   http: 80,
   https: 443,
   txt: 0,
   srv: 0,
 }
 
-const listenerExcludedProtos = new Set(['http', 'https', 'txt', 'srv'])
+const listenerExcludedProtos = new Set(['http', 'https', 'txt', 'srv', 'derp'])
 const protos = computed(() => Object.fromEntries(Object.entries(allProtos).filter(([proto]) =>
   proto !== 'http3' || props.runtimeCapabilities === undefined || props.runtimeCapabilities.includes(HTTP3_CAPABILITY))))
 const listenerProtos = computed(() => Object.fromEntries(
@@ -468,7 +471,7 @@ function removeVpnPortalClient(index: number) {
                     <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('initial_nodes_help')"></span>
                   </div>
                   <div class="items-center flex flex-col p-fluid gap-y-2">
-                    <UrlListInput id="initial_nodes" v-model="curNetwork.peer_urls" :protos="protos"
+                    <UrlListInput id="initial_nodes" :derp-map-api="derpMapApi" v-model="curNetwork.peer_urls" :protos="protos"
                       defaultUrl="tcp://:11010" :add-label="t('add_initial_node')"
                       :placeholder="t('initial_node_placeholder')" />
                   </div>
@@ -811,14 +814,18 @@ function removeVpnPortalClient(index: number) {
                     </div>
                     <!-- Small screen view -->
                     <div v-else class="flex justify-between items-center p-2 border-b">
-                      <span>{{ row.proto }}://{{ row.bind_ip }}:{{ row.bind_port }}/{{ row.dst_ip }}:{{
-                        row.dst_port }}</span>
+                      <div class="min-w-0 break-all">
+                        <span>{{ row.proto }}://{{ row.bind_ip }}:{{ row.bind_port }}/{{ row.dst_ip }}:{{ row.dst_port }}</span>
+                        <small v-if="row.comment" class="block">{{ row.comment }}</small>
+                      </div>
                       <div class="flex gap-2">
                         <Button icon="pi pi-pencil" class="p-button-sm" @click="openPortForwardEditor(index)" />
                         <Button icon="pi pi-trash" class="p-button-sm p-button-danger"
                           @click="removeRow(index, curNetwork.port_forwards)" />
                       </div>
                     </div>
+                    <InputText v-if="!isCompact" v-model="row.comment" class="mt-2 w-full"
+                      :aria-label="t('port_forwards_comment')" :placeholder="t('port_forwards_comment')" />
                   </div>
 
                   <div class="flex justify-content-end mt-4">
@@ -851,6 +858,8 @@ function removeVpnPortalClient(index: number) {
                           :min="1" :max="65535" class="max-w-20" />
                       </InputGroup>
                       <small v-if="portForwardEditorInvalid" class="p-error">{{ t('port_forwards_invalid_ip') }}</small>
+                      <InputText v-model="editingPortForwardData.comment" :aria-label="t('port_forwards_comment')"
+                        :placeholder="t('port_forwards_comment')" />
                     </div>
                     <template #footer>
                       <Button :label="t('web.common.cancel')" icon="pi pi-times" @click="editingPortForward = false"

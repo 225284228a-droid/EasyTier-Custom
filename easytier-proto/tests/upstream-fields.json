@@ -1,5 +1,5 @@
 {
-  "commit": "0009db4c226b3c34b0ec5350ec9dfba83252f5da",
+  "commit": "0e6585566004b6df80395eaa4b4ec07e1395033b",
   "fields": [
     {"message":"easytier.ApiSpelling","field":"field","number":1,"type":9,"type_name":"","label":1,"proto3_optional":false,"retained":true},
     {"message":"easytier.ApiSpelling","field":"negate","number":2,"type":8,"type_name":"","label":1,"proto3_optional":false,"retained":true},
@@ -862,6 +862,17 @@
     {"message":"web.HeartbeatRequest","field":"support_dns_config_patch","number":13,"type":8,"type_name":"","label":1,"proto3_optional":true,"retained":true},
     {"message":"web.HeartbeatResponse","field":"heartbeat_interval_ms","number":1,"type":13,"type_name":"","label":1,"proto3_optional":true,"retained":true},
     {"message":"web.HeartbeatResponse","field":"heartbeat_timeout_ms","number":2,"type":13,"type_name":"","label":1,"proto3_optional":true,"retained":true},
-    {"message":"web.GetFeatureResponse","field":"support_encryption","number":1,"type":8,"type_name":"","label":1,"proto3_optional":false,"retained":true}
+    {"message":"web.GetFeatureResponse","field":"support_encryption","number":1,"type":8,"type_name":"","label":1,"proto3_optional":false,"retained":true},
+    {"message":"common.PeerFeatureFlag","field":"overlay_owner_peer_id","number":14,"type":13,"type_name":"","label":1,"proto3_optional":true,"retained":true},
+    {"message":"common.PeerFeatureFlag","field":"disable_relay_data","number":13,"type":8,"type_name":"","label":1,"proto3_optional":false,"retained":true},
+    {"message":"common.PortForwardConfigPb","field":"comment","number":4,"type":9,"type_name":"","label":1,"proto3_optional":true,"retained":true},
+    {"message":"common.PortForwardConfigPb","field":"bind_scope_id","number":5,"type":13,"type_name":"","label":1,"proto3_optional":false,"retained":true},
+    {"message":"common.PortForwardConfigPb","field":"dst_scope_id","number":6,"type":13,"type_name":"","label":1,"proto3_optional":false,"retained":true},
+    {"message":"peer_rpc.PeerConnNoiseMsg1Pb","field":"client_static_pubkey","number":7,"type":12,"type_name":"","label":1,"proto3_optional":true,"retained":true},
+    {"message":"peer_rpc.PeerConnNoiseMsg2Pb","field":"encrypted_root_key","number":12,"type":12,"type_name":"","label":1,"proto3_optional":true,"retained":true},
+    {"message":"peer_rpc.RelayNoiseMsg1Pb","field":"protected_session","number":6,"type":8,"type_name":"","label":1,"proto3_optional":false,"retained":true},
+    {"message":"peer_rpc.RelayNoiseMsg2Pb","field":"protected_session","number":11,"type":8,"type_name":"","label":1,"proto3_optional":false,"retained":true},
+    {"message":"api.manage.PortForwardConfig","field":"comment","number":6,"type":9,"type_name":"","label":1,"proto3_optional":true,"retained":true},
+    {"message":"web.HeartbeatRequest","field":"support_port_forward_comments","number":14,"type":8,"type_name":"","label":1,"proto3_optional":false,"retained":true}
   ]
 }

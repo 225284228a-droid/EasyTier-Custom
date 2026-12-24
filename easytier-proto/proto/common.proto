@@ -305,6 +305,10 @@ message PeerFeatureFlag {
   bool need_p2p = 9;
   bool disable_p2p = 10;
   bool ipv6_public_addr_provider = 11;
+  optional uint32 overlay_owner_peer_id = 14;
+  bool disable_relay_data = 13;
+  // Custom P2P disguise protocol negotiation flags (high tags, no collision
+  // with upstream fields).
   bool prefer_wss_http3_for_p2p = 50012;
   bool disable_wss_http3_for_p2p = 50013;
   bool only_use_wss_http3_for_p2p = 50014;
@@ -319,6 +323,9 @@ message PortForwardConfigPb {
   SocketAddr bind_addr = 1;
   SocketAddr dst_addr = 2;
   SocketType socket_type = 3;
+  optional string comment = 4;
+  uint32 bind_scope_id = 5;
+  uint32 dst_scope_id = 6;
 }
 
 message ProxyDstInfo { SocketAddr dst_addr = 1; }

@@ -141,7 +141,7 @@ mod tests {
         let count = |sql: &'static str| {
             let db = &db;
             async move {
-                db.query_one(sea_orm::Statement::from_string(
+                db.query_one_raw(sea_orm::Statement::from_string(
                     db.get_database_backend(),
                     sql,
                 ))

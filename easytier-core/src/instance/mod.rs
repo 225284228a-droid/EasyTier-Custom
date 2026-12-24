@@ -4,6 +4,8 @@ mod build_capabilities;
 mod config;
 #[cfg(feature = "proxy-smoltcp-stack")]
 mod data_plane_extension;
+#[cfg(feature = "derp")]
+mod derp;
 mod lifecycle;
 mod management;
 #[cfg(feature = "web-client")]
@@ -416,6 +418,8 @@ where
     pub(super) peer_manager: Arc<PeerManagerCore>,
     packet_plane: Arc<CorePacketPlane>,
     pub(super) manual: Option<ManualConnectorManager<H>>,
+    #[cfg(feature = "derp")]
+    derp: Option<derp::DerpRuntime<H>>,
     pub(super) direct: Option<DirectConnectorManager<H>>,
     #[cfg(feature = "tcp-hole-punch")]
     tcp_hole_punch: Option<TcpHolePunchConnector<H, PeerManagerCore>>,
@@ -483,14 +487,12 @@ where
         if let Some(stun_override) = &adapters.stun_override {
             return stun_override.clone();
         }
-        Arc::new(StunInfoCollector::new_with_socket_contexts(
+        Arc::new(StunInfoCollector::new_with_server_config(
             adapters.host.clone(),
             adapters.dns.clone(),
             config.direct.udp_bind.context.clone(),
             config.direct.tcp_bind.context.clone(),
-            config.stun.udp_servers.clone(),
-            config.stun.tcp_servers.clone(),
-            config.stun.udp_v6_servers.clone(),
+            config.stun.clone(),
         ))
     }
 
@@ -734,6 +736,15 @@ where
                 crate::connectivity::protocol::CoreServerProtocolConfig::default(),
             ))
         });
+        #[cfg(feature = "derp")]
+        let derp = (connectivity_mode == CoreConnectivityMode::Full).then(|| {
+            derp::DerpRuntime::new(
+                host.clone(),
+                dns.clone(),
+                manual_options.tcp_bind.clone(),
+                runtime_config.snapshot().peer.clone(),
+            )
+        });
         let manual = if let Some(protocol) = &protocol {
             let endpoint_resolver = Arc::new(CoreManualEndpointResolver::new(
                 host.clone(),
@@ -905,6 +916,8 @@ where
             peer_manager,
             packet_plane,
             manual,
+            #[cfg(feature = "derp")]
+            derp,
             direct,
             #[cfg(feature = "tcp-hole-punch")]
             tcp_hole_punch,
@@ -1009,6 +1022,14 @@ where
     ) -> anyhow::Result<()> {
         #[cfg(feature = "test-utils")]
         let reload_acl = self.runtime_config.snapshot().services.acl != config.services.acl;
+        #[cfg(feature = "derp")]
+        let derp_change = if self.state() == CoreInstanceState::Running {
+            self.prepare_derp(&config.peer).await?
+        } else {
+            None
+        };
+        #[cfg(feature = "derp")]
+        let mut derp_cleanup = None;
         let (published, cleanup) = self
             .peer_manager
             .update_runtime_config_with(config, || {
@@ -1016,6 +1037,10 @@ where
                 let cleanup = prepared.map(|prepared| prepared.commit());
                 #[cfg(not(feature = "proxy-smoltcp-stack"))]
                 let cleanup: Option<tokio::task::JoinHandle<()>> = None;
+                #[cfg(feature = "derp")]
+                if let Some(change) = derp_change {
+                    derp_cleanup = change.commit();
+                }
                 commit_config();
                 cleanup
             })
@@ -1026,6 +1051,10 @@ where
         }
         self.proxy_cidr_table
             .update_snapshot(proxy_cidr_snapshot(&published));
+        #[cfg(feature = "derp")]
+        if let Some(cleanup) = derp_cleanup {
+            cleanup.await?;
+        }
         if let Some(cleanup) = cleanup {
             let _ = cleanup.await;
         }
@@ -1043,6 +1072,25 @@ where
         config: &CoreInstanceRuntimeConfig,
     ) -> anyhow::Result<()> {
         build_capabilities::validate_runtime(config)?;
+        #[cfg(feature = "derp")]
+        if config
+            .peer
+            .pinned_peers
+            .iter()
+            .any(|(url, _)| url.scheme() == "derp")
+            || self
+                .runtime_config
+                .snapshot()
+                .peer
+                .pinned_peers
+                .iter()
+                .any(|(url, _)| url.scheme() == "derp")
+        {
+            self.derp
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("DERP discovery requires full connectivity"))?
+                .validate(&config.peer)?;
+        }
         #[cfg(feature = "vpn-portal")]
         self.vpn_portal.validate_runtime_config(config)?;
         Ok(())

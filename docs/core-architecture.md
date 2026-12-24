@@ -114,6 +114,7 @@ The native crate owns:
 - UPnP and NAT-PMP operations;
 - Unix and FakeTCP resources;
 - WebSocket/WSS, QUIC, WireGuard, and KCP concrete engines;
+- native Magic DNS serving and system DNS integration;
 - CLI, web, GUI, FFI, and native management presentation.
 
 Native code may translate values and assemble Adapters. It must not maintain a
@@ -158,13 +159,6 @@ Foundation must not depend on a domain layer.
 - OS-independent defaults;
 - peer, encryption, gateway, and API input models;
 - normalized runtime snapshots and the live runtime configuration store.
-
-`easytier-proto` generates defaults, form ownership and direct API-to-TOML
-flag paths from the existing `common.Flags` annotations. Compound document
-edits stay explicit in the persisted-config merge. Extension field capabilities
-and Host prerequisites live in `easytier-proto/config-capabilities.json`; Rust
-advertisement/patch validation and frontend capability filtering consume
-generated views of that same metadata.
 
 The Host supplies platform facts through `CoreInstanceHostConfig`. Core applies
 the policy that combines those facts with TOML input. This is especially
@@ -298,6 +292,9 @@ connection state, route state, manager services, and finally foreign-network
 and peer-center composition. Callers consume the public surface declared by
 the domain rather than reaching into a parallel native peer owner.
 
+[Overlay peers](overlay-peers.md) describe how a transport can attach an
+addressless routing node to the same graph through a local Ring tunnel.
+
 `rpc/` owns the peer-flavoured RPC transport, packet fragmentation, client and
 server lifecycle, handler registry, and standalone listener/client lifecycle.
 Generated service descriptors and message types remain in `easytier-proto`.
@@ -312,6 +309,7 @@ Generated service descriptors and message types remain in `easytier-proto`.
 - SOCKS5 framing, authentication, association, routing, and session state;
 - wrapped-transport planning and session state used by KCP and QUIC Adapters;
 - DHCP allocation policy;
+- Magic DNS route and response policy;
 - VPN portal client/session policy;
 - UDP broadcast classification and rewrite policy.
 
@@ -336,19 +334,12 @@ generic completion, cancellation, free, drain, and take transitions. The data
 plane retains TCP/UDP resource ownership, operation metadata, route deadlines,
 and error semantics.
 
-`DataPlaneRuntime` owns the peer-packet pipeline shared by smoltcp, SOCKS5,
-port forwarding, and FFI/WASI callers. A UDP socket owns its bound local
-endpoint from bind until close, so it can receive before its first send.
-Virtual UDP ports are reserved per instance independently of Host sockets.
-
-Local UDP fragments follow the binding selected by their first fragment;
-earlier tails wait in a shallow cache. The cache retains at most 1,024 routes
-and 1 MiB of pending bytes with a one-second idle timeout. A binding's
-registration prevents closed sockets from transferring cached fragments to a
-replacement binding. Address changes and shutdown clear the cache. Random
-smoltcp seeds reduce repeated IP IDs, while residual 16-bit ID collisions can
-still cause UDP loss or unintended downstream delivery. Released packet
-batches continue at the next filter in the current pipeline snapshot.
+The proposed restructuring of the smoltcp data plane, SOCKS5 and port-forward
+Adapters, portable KCP engine, event-driven FFI/WASI completion model, and Go
+Host integration is tracked in
+[`data-plane-runtime-plan.md`](data-plane-runtime-plan.md). That document is a
+future implementation plan; this document remains the source of truth for the
+currently implemented architecture until the plan is completed.
 
 ### Instance and management
 
@@ -436,7 +427,7 @@ The native composition owns `SharedVirtualNicRegistry`. Named desktop TUNs
 are shared within a network namespace; mobile instances attach to one supplied
 TUN descriptor. Members own address, route, and MTU claims, not the physical
 device. Bootstrap route cleanup runs only when that device is created. Mobile
-IPv6 claims are initialized before forwarding and follow virtual address updates.
+IPv6 claims are initialized before forwarding and follow public IPv6 updates.
 Mobile VPN configuration is projected from admitted members' native claims.
 Admission keeps unchanged attached members ahead of conflicting newcomers or
 reconfigured members. Rejected members are reported individually, while the
@@ -467,6 +458,10 @@ polls member streams in rotation and writes directly to their sinks, with no
 per-member forwarding tasks or intermediate packet queues. Desktop and mobile
 use one dispatch loop; mobile descriptor replacement is a control message.
 The loop consumes Tokio's cooperative budget even when packets are dropped.
+
+Only the member running the Magic DNS resolver claims its shared fake-IP
+route. The claim is removed before resolver shutdown and acquired by the next
+serving member after takeover. Client-only runners do not claim that route.
 
 The dispatcher preserves desktop kernel-forwarded subnet sources. It corrects
 wrong-member local sources and, on mobile, synthetic sources. Native local
@@ -587,8 +582,11 @@ Important core feature relationships are:
 - `proxy-packet` enables portable packet parsing/proxy machinery and the
   required smoltcp packet features.
 - `proxy-smoltcp-stack` adds the async TCP/UDP smoltcp stack.
-- `dns-resolver` is the shared Hickory resolver leaf used by endpoint discovery.
+- `dns-resolver` is the shared Hickory resolver leaf used by endpoint
+  discovery and Magic DNS without coupling either capability to the other.
 - `endpoint-discovery` adds HTTPS endpoint discovery dependencies.
+- `magic-dns` enables its DNS server, management wire messages, and portable
+  packet-query integration.
 - `tcp-hole-punch` enables the TCP hole-punch runtime.
 - `dhcp-ipv4`, `public-ipv6-provider`, `vpn-portal`,
   `wrapped-transport`, and `proxy-cidr-monitor` are independent gateway or
@@ -682,3 +680,14 @@ Tauri, and contrib. The archived Rust test suite contains both `easytier` and
 These limitations are not reasons to add fallback owners or parallel state.
 Fixes should preserve the ownership rules above and address the responsible
 Module directly.
+
+---
+
+## Custom fork architecture additions
+
+The fork keeps the upstream module boundaries above. Its additions are:
+
+- `easytier-proto` generates defaults, form ownership and direct API-to-TOML flag paths from the existing `common.Flags` annotations. Compound document edits stay explicit in the persisted-config merge. Extension field capabilities and Host prerequisites live in `easytier-proto/config-capabilities.json`; Rust advertisement/patch validation and frontend capability filtering consume generated views of that same metadata.
+- `DataPlaneRuntime` owns the peer-packet pipeline shared by smoltcp, SOCKS5, port forwarding, and FFI/WASI callers. A UDP socket owns its bound local endpoint from bind until close, so it can receive before its first send. Virtual UDP ports are reserved per instance independently of Host sockets.
+- Local UDP fragments follow the binding selected by their first fragment; earlier tails wait in a shallow cache. The cache retains at most 1,024 routes and 1 MiB of pending bytes with a one-second idle timeout. A binding registration prevents closed sockets from transferring cached fragments to a replacement binding. Address changes and shutdown clear the cache. Random smoltcp seeds reduce repeated IP IDs, while residual 16-bit ID collisions can still cause UDP loss or unintended downstream delivery. Released packet batches continue at the next filter in the current pipeline snapshot.
+- The native composition tracks mobile IPv6 claims through virtual address updates. Custom peer transports/parallel scheduling, local TOML and console behavior are documented in [CUSTOM_CHANGES.md](CUSTOM_CHANGES.md); upstream DERP/overlay peers, encrypted-root session admission, queue/backpressure and native DNS stay as upstream documents them.

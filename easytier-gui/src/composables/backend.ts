@@ -88,6 +88,10 @@ export async function observeLocalConfigs() {
   return invoke<Omit<LocalConfigs.LocalConfigSnapshot, 'online' | 'capabilities'>>('observe_local_configs')
 }
 
+export function importDerpMap(source: string) {
+  return invoke<string[]>('import_derp_map', { source })
+}
+
 export async function patchLocalConfig(request: LocalConfigs.LocalConfigPatchRequest) {
   return invoke<LocalConfigs.LocalConfigPatchResult>('patch_local_config', { request: { ...request, inst_id: Utils.StrToUuid(request.inst_id) } })
 }

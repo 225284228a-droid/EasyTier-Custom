@@ -8,8 +8,8 @@
 本仓库独立演进传输协议、NAT 打洞和本地配置管理功能，保留 EasyTier 上游 Git 历史、作者归属，以及与上游相同的 **GNU LGPL v3.0** [开源许可证](LICENSE)。第三方代码原有的许可证声明继续保留。
 
 - **[完整改动说明、配置选项与兼容性](docs/CUSTOM_CHANGES.md)**
-- 主要改动：本地 TOML 持久化管理、多配置服务器、WSS/HTTP3 传输与 P2P 策略、SNI、冗余连接清理，以及实验性 TCP 对称 NAT 端口预测打洞。
-- 上游基线：[`5af90471bfe654d097f7e488a2699f2850db7dd2`](https://github.com/EasyTier/EasyTier/commit/5af90471bfe654d097f7e488a2699f2850db7dd2)（2026-10-19），不代表已同步官方最新主线。
+- 主要改动：本地 TOML 持久化管理与去中心化网页控制台、多配置服务器、真实 HTTP3 与 WSS 伪装传输、同协议多条并行连接与带宽遥测、HTTP3 自适应 FEC、P2P 伪装策略与冗余连接清理，以及实验性 TCP 对称 NAT 端口预测打洞。
+- 上游基线：[`0e6585566004b6df80395eaa4b4ec07e1395033b`](https://github.com/EasyTier/EasyTier/commit/0e6585566004b6df80395eaa4b4ec07e1395033b)（2026-12-24，`v2.7.2-3-g0e658556`）。该固定基线包含上游 DERP/overlay 节点、加密根会话、背压/RPC 批处理、原生 DNS 集成与 Windows UDP 广播捕获；不代表与未来官方主线保持同步。
 - [本项目问题反馈](https://github.com/225284228a-droid/EasyTier-Custom/issues) · [本项目发布页](https://github.com/225284228a-droid/EasyTier-Custom/releases)
 
 下面保留的是原版 EasyTier 的介绍。其中徽章、下载与安装命令、官方控制台和赞助链接指向 **EasyTier 上游**，不代表本魔改版本的构建或服务。使用本版改动需要构建本仓库源码。
@@ -158,11 +158,13 @@ sudo easytier-core -d --network-name abc --network-secret abc -p tcp://<公共�
 
 EasyTier 本质上是去中心化的，没有服务器和客户端的区分。只要一个设备能与虚拟网络中的任何节点通信，它就可以加入虚拟网络。以下是如何设置去中心化网络：
 
+自建节点供自己或团队使用时，建议开启私有模式（`--private-mode`），防止未经授权的其他网络借用节点中继流量。使用 TOML 配置时，在 `[flags]` 下设置 `private_mode = true`。运行以下命令前，请在每台设备上将 `NETWORK_SECRET` 环境变量设为同一个强随机密钥。
+
 1. 启动第一个节点（节点 A）：
 
 ```bash
 # 启动第一个节点
-sudo easytier-core -i 10.144.144.1
+sudo easytier-core -i 10.144.144.1 --private-mode --network-name mynet --network-secret "${NETWORK_SECRET:?}"
 ```
 
 启动后，该节点将默认监听以下端口：
@@ -176,7 +178,7 @@ sudo easytier-core -i 10.144.144.1
 
 ```bash
 # 使用第一个节点的公网 IP 连接
-sudo easytier-core -i 10.144.144.2 -p udp://第一个节点的公网IP:11010
+sudo easytier-core -i 10.144.144.2 --private-mode --network-name mynet --network-secret "${NETWORK_SECRET:?}" -p udp://第一个节点的公网IP:11010
 ```
 
 3. 验证连接：
@@ -199,7 +201,7 @@ easytier-cli node
 
 ```bash
 # 使用任何现有节点的公网 IP 连接
-sudo easytier-core -i 10.144.144.3 -p udp://任何现有节点的公网IP:11010
+sudo easytier-core -i 10.144.144.3 --private-mode --network-name mynet --network-secret "${NETWORK_SECRET:?}" -p udp://任何现有节点的公网IP:11010
 ```
 
 ### 🔍 高级功能
@@ -297,11 +299,11 @@ easytier-cli vpn-portal
 
 您可以运行自己的公共共享节点来帮助其他节点相互发现。公共共享节点只是一个普通的 EasyTier 网络（具有相同的网络名称和密钥），其他网络可以连接到它。
 
-要运行公共共享节点：
+如果您打算向其他网络公开提供中继，请保持私有模式关闭（默认设置）。启动前，请将 `NETWORK_SECRET` 环境变量设为您自己的强随机密钥。
 
 ```bash
 # 公共共享节点无需指定 IPv4 地址
-sudo easytier-core --network-name mysharednode --network-secret mysharednode
+sudo easytier-core --network-name mysharednode --network-secret "${NETWORK_SECRET:?}"
 ```
 
 网络设置成功后，您可以轻松配置它以在系统启动时自动启动。请参阅 [一键注册服务指南](https://easytier.cn/en/guide/network/oneclick-install-as-service.html) 了解如何将 EasyTier 注册为系统服务。

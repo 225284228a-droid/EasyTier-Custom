@@ -8,7 +8,7 @@ use std::{
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use prost::Message;
 use tokio::task::JoinSet;
 
@@ -26,12 +26,11 @@ use crate::{
     tunnel::{
         Tunnel, ZCPacketStream,
         mpsc::{MpscTunnel, MpscTunnelSender},
-        ring::create_ring_tunnel_pair,
     },
 };
 
 use super::{
-    Transport,
+    Transport, create_rpc_tunnel_pair,
     dispatch::dispatch_request,
     packet::{
         PacketMerger, accepted_compression_algo, build_rpc_packet, compress_packet,
@@ -69,7 +68,7 @@ impl Server {
     }
 
     pub fn new_with_registry(registry: Arc<ServiceRegistry>) -> Self {
-        let (ring_a, ring_b) = create_ring_tunnel_pair();
+        let (ring_a, ring_b) = create_rpc_tunnel_pair();
 
         Self {
             registry,
@@ -138,7 +137,14 @@ impl Server {
         let stopped = self.stopped.clone();
         self.tasks.lock().unwrap().spawn(async move {
             let mut mpsc = mpsc;
-            let mut rx = mpsc.get_stream();
+            let mut rx = mpsc
+                .get_stream()
+                .map_ok(|packet| {
+                    futures::stream::iter(
+                        packet.into_batch().map(Ok::<_, crate::tunnel::TunnelError>),
+                    )
+                })
+                .try_flatten();
 
             while let Some(packet) = rx.next().await {
                 let packet = match packet {
@@ -316,10 +322,8 @@ impl Server {
                 accepted_algo: accepted_compression_algo().into(),
             },
         });
-        for packet in packets {
-            if let Err(err) = sender.send(packet).await {
-                tracing::error!(?err, "Failed to send response packet");
-            }
+        if let Err(err) = sender.send(crate::packet::ZCPacket::batch(packets)).await {
+            tracing::error!(?err, "Failed to send response packet");
         }
     }
 

@@ -185,6 +185,9 @@ export interface ConsoleInfo {
     username: string;
     config_server_protocol: string;
     config_server_port: number;
+    /// Operator-configured address for the enrollment command; absent when the
+    /// dashboard should use the browser origin.
+    config_server_host?: string | null;
     webhook_auth: boolean;
 }
 
@@ -766,8 +769,20 @@ export class ApiClient {
         if (scope !== this.persistenceScope) throw new Error('Connection scope changed');
         return this.machineCapabilities.get(machine_id) ?? [];
     }
+
+    public async import_derp_map(source: string): Promise<string[]> {
+        try {
+            return await this.client.post<unknown, string[]>('/derp-map', { source });
+        } catch (error) {
+            if (axios.isAxiosError(error) && error.response) {
+                throw error.response.status === 413 ? 'too_large' : error.response.data;
+            }
+            throw error;
+        }
+    }
+
     public get_remote_client(machine_id: string): Api.RemoteClient {
-        return new WebRemoteClient(machine_id, this.client, () => this.runtime_capabilities(machine_id), () => this.persistenceScope);
+        return new WebRemoteClient(machine_id, this.client, () => this.runtime_capabilities(machine_id), () => this.persistenceScope, this);
     }
 }
 
@@ -780,7 +795,7 @@ class WebRemoteClient implements Api.RemoteClient {
     private knownInstanceIds = new Set<string>();
     private readonly boundScope: string;
     public get scope(): string { return this.scopeSource(); }
-    constructor(machine_id: string, client: AxiosInstance, private capabilitySource: () => Promise<string[]>, private scopeSource: () => string) {
+    constructor(machine_id: string, client: AxiosInstance, private capabilitySource: () => Promise<string[]>, private scopeSource: () => string, private maps: Api.DerpMapApi) {
         this.machine_id = machine_id;
         this.client = client;
         this.boundScope = this.scope;
@@ -806,6 +821,9 @@ class WebRemoteClient implements Api.RemoteClient {
         this.ensureScope();
         Capabilities.assertPatchCapabilities(request.config ?? {}, request.field_mask, this.capabilities ?? []);
         return await this.client.post(`/machines/${this.machine_id}/local-configs/patch`, { ...request, inst_id: Utils.StrToUuid(request.inst_id) });
+    }
+    import_derp_map(source: string): Promise<string[]> {
+        return this.maps.import_derp_map(source);
     }
     async validate_config(config: NetworkTypes.NetworkConfig): Promise<Api.ValidateConfigResponse> {
         const response = await this.client.post<NetworkTypes.NetworkConfig, ValidateConfigResponse>(`/machines/${this.machine_id}/validate-config`, {

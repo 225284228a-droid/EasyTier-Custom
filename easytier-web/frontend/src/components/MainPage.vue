@@ -29,6 +29,7 @@ import ApiClient, { type BlockedDevice } from '../modules/api';
 import { createNetworkDiscovery, provideNetworkDiscovery } from '../modules/networkDiscovery';
 import { NETWORK_SECTIONS } from '../modules/meshNetworkContext';
 import { getApiBase } from '../modules/api-host';
+import { enrollCommand as buildEnrollCommand } from '../modules/enroll';
 
 const { t } = useI18n()
 const router = useRouter();
@@ -113,12 +114,7 @@ const centralEnabled = computed(() => enrollInfo.value?.webhook_auth === false);
 // Central networks join the recognized ones as soon as the mode is known.
 watch(centralEnabled, enabled => { if (enabled) void discovery.refresh(); });
 
-const enrollCommand = computed(() => {
-    if (!enrollInfo.value) return '';
-    const host = new URL(getApiBase(), window.location.href).hostname;
-    const { config_server_protocol: proto, config_server_port: port, username } = enrollInfo.value;
-    return `easytier-core --config-server ${proto}://${host}:${port}/${username}`;
-});
+const enrollCommand = computed(() => enrollInfo.value ? buildEnrollCommand(enrollInfo.value) : '');
 
 const toggleEnrollBell = async (event: Event) => {
     enrollBell.value.toggle(event);

@@ -148,6 +148,7 @@ async fn test_magic_dns_server_instance() {
         Some(tun_name),
         tun_ip,
         fake_ip,
+        None,
     )
     .await
     .unwrap();
@@ -278,10 +279,16 @@ async fn test_magic_dns_update_replaces_records_for_same_client() {
     let (core_instance, _packet_receiver) = build_test_core(ctx.clone()).await;
 
     let fake_ip = Ipv4Addr::from_str(MAGIC_DNS_FAKE_IP).unwrap();
-    let dns_server_inst =
-        MagicDnsServerInstance::new(core_instance.packet_plane(), ctx, None, tun_ip, fake_ip)
-            .await
-            .unwrap();
+    let dns_server_inst = MagicDnsServerInstance::new(
+        core_instance.packet_plane(),
+        ctx,
+        None,
+        tun_ip,
+        fake_ip,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(
         dns_server_inst
             .data
@@ -411,13 +418,80 @@ async fn dns_address(server: &MagicDnsServerInstance, name: &str) -> Option<Ipv4
             source: "127.0.0.1:5353".parse().unwrap(),
             payload: message.to_vec().unwrap(),
         })
-        .await
-        .unwrap();
+        .await;
+    let bytes = match bytes {
+        easytier_core::gateway::magic_dns::MagicDnsQueryResult::Response(bytes) => bytes,
+        easytier_core::gateway::magic_dns::MagicDnsQueryResult::Forward { response, .. } => {
+            response.await
+        }
+    }
+    .unwrap();
     Message::from_vec(&bytes)
         .unwrap()
         .answers()
         .iter()
         .find_map(|record| record.data().as_a().map(|address| address.0))
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn runner_reconnects_publisher_without_replacing_server() {
+    use crate::proto::{
+        magic_dns::MagicDnsServerRpcClientFactory, rpc::standalone::runtime_rpc_client,
+    };
+
+    let ctx = get_mock_global_ctx();
+    let inet = "100.100.100.8/24".parse::<Ipv4Inet>().unwrap();
+    ctx.set_ipv4(Some(inet));
+    let (core, _packets) = build_test_core(ctx.clone()).await;
+    let mut runner = DnsRunner::new(
+        core.packet_plane(),
+        ctx.clone(),
+        None,
+        inet,
+        MAGIC_DNS_FAKE_IP.parse().unwrap(),
+    );
+    let stop = CancellationToken::new();
+    let token = stop.clone();
+    let task = tokio::spawn(async move { runner.run(token).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_observer, rpc) = loop {
+            let mut observer = runtime_rpc_client(super::MAGIC_DNS_INSTANCE_ADDR.parse().unwrap());
+            if let Ok(rpc) = observer
+                .scoped_client::<MagicDnsServerRpcClientFactory<BaseController>>(String::new())
+                .await
+                && rpc
+                    .heartbeat(Default::default(), Default::default())
+                    .await
+                    .is_ok()
+            {
+                break (observer, rpc);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        // An invalid live configuration makes the local publisher exit. Check all
+        // three transitions through the same observer connection.
+        for (domain, published) in [("retry.test.", true), (".", false), ("retry.test.", true)] {
+            ctx.config.set_dns(Some(DnsConfig {
+                domain: Some(domain.to_string()),
+                ..Default::default()
+            }));
+            loop {
+                let response = rpc
+                    .get_dns_record(Default::default(), Default::default())
+                    .await
+                    .unwrap();
+                if response.records.contains_key("retry.test.") == published {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    task.await.unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -434,6 +508,7 @@ async fn test_magic_dns_live_configuration_and_publisher_lifecycle() {
         None,
         tun_ip,
         MAGIC_DNS_FAKE_IP.parse().unwrap(),
+        None,
     )
     .await
     .unwrap();
@@ -546,6 +621,7 @@ async fn test_magic_dns_released_client_connection_lifecycle() {
         None,
         tun_ip,
         MAGIC_DNS_FAKE_IP.parse().unwrap(),
+        None,
     )
     .await
     .unwrap();

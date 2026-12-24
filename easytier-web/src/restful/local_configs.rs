@@ -59,7 +59,7 @@ async fn observe(
     State(manager): State<AppStateInner>,
     Path(machine): Path<Uuid>,
 ) -> Result<Json<LocalConfigView>, HttpHandleError> {
-    let user = authed_user_id(&auth)?;
+    let user = authed_user_id(&auth).await?;
     let view = manager
         .local_configs(user, machine)
         .await
@@ -83,7 +83,7 @@ async fn patch(
     Path(machine): Path<Uuid>,
     Json(request): Json<PatchPersistedConfigRequest>,
 ) -> Result<Json<LocalConfigView>, HttpHandleError> {
-    let user = authed_user_id(&auth)?;
+    let user = authed_user_id(&auth).await?;
     Ok(Json(
         manager
             .patch_local_config(user, machine, request)

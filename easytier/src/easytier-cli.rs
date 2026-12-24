@@ -172,7 +172,12 @@ enum OutputFormat {
 
 #[derive(Parser, Debug)]
 struct InstanceSelectArgs {
-    #[arg(short = 'i', long = "instance-id", help = "the instance id")]
+    #[arg(
+        short = 'i',
+        long = "instance-id",
+        conflicts_with = "name",
+        help = "the instance id"
+    )]
     id: Option<uuid::Uuid>,
 
     #[arg(short = 'n', long = "instance-name", help = "the instance name")]
@@ -359,7 +364,6 @@ struct AclSetArgs {
     /// The TOML uses the same shape as the `[acl]` section of an easytier
     /// configuration file, for example:
     ///
-    /// ```toml
     /// [acl.acl_v1]
     /// [[acl.acl_v1.chains]]
     /// name = "Inbound"
@@ -369,12 +373,14 @@ struct AclSetArgs {
     /// [[acl.acl_v1.chains.rules]]
     /// protocol = 3
     /// action = 1
-    /// ```
     ///
     /// Using `@/path/to/acl.toml` makes it easy to manage and debug the full
     /// ACL offline. The whole ACL is replaced at runtime without restarting
     /// easytier-core.
-    #[arg(help = "full ACL TOML string or '@path/to/acl.toml'")]
+    #[arg(
+        verbatim_doc_comment,
+        help = "full ACL TOML string or '@path/to/acl.toml'"
+    )]
     acl: String,
 }
 
@@ -384,6 +390,41 @@ enum AclSubCommand {
     Stats,
     /// Replace the whole ACL at runtime without restarting easytier-core
     Set(AclSetArgs),
+}
+
+fn parse_acl(text: &str) -> Result<Acl, Error> {
+    #[derive(serde::Deserialize)]
+    struct PatchRequestJson {
+        patch: InstanceConfigPatch,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct AclWrapper {
+        acl: Acl,
+    }
+
+    let acl = if let Ok(req) = serde_json::from_str::<PatchRequestJson>(text) {
+        req.patch.acl.and_then(|a| a.acl).unwrap_or_default()
+    } else if let Ok(wrapper) = serde_json::from_str::<AclWrapper>(text) {
+        wrapper.acl
+    } else if let Ok(acl) = serde_json::from_str::<Acl>(text) {
+        acl
+    } else {
+        #[derive(serde::Deserialize)]
+        struct AclToml {
+            acl: Option<Acl>,
+        }
+        let wrapper: AclToml = toml::from_str(text).context(
+            "failed to parse ACL as either JSON or TOML (expected `[acl.acl_v1]` structure)",
+        )?;
+        wrapper.acl.unwrap_or_default()
+    };
+    if acl.is_empty() {
+        anyhow::bail!(
+            "parsed ACL is empty; provide at least one chain or a non-empty group under `[acl.acl_v1]`"
+        );
+    }
+    Ok(acl)
 }
 
 #[derive(Args, Debug)]
@@ -402,6 +443,8 @@ enum PortForwardSubCommand {
         bind_addr: String,
         #[arg(help = "Destination address (e.g., 10.1.1.1:80)")]
         dst_addr: String,
+        #[arg(long, help = "Comment for this rule")]
+        comment: Option<String>,
     },
     /// Remove port forward rule
     Remove {
@@ -773,10 +816,80 @@ fn format_credential_peers(data: &CredentialPeersData) -> String {
     builder.build().with(Style::rounded()).to_string()
 }
 
+fn overlay_owner(route: &ApiRoute) -> Option<u32> {
+    route.feature_flag.as_ref()?.overlay_owner_peer_id
+}
+
+fn route_display_name(route: &ApiRoute) -> String {
+    if route.hostname.is_empty() && overlay_owner(route).is_some() {
+        format!("overlay-{}", route.peer_id)
+    } else {
+        route.hostname.clone()
+    }
+}
+
+fn peer_cost(route: &ApiRoute, local_peer_id: u32) -> String {
+    if route.cost == 1 && overlay_owner(route) == Some(local_peer_id) {
+        "ring".to_owned()
+    } else {
+        cost_to_str(route.cost)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use easytier::proto::api::instance::PeerConnInfo;
+
+    #[cfg(feature = "websocket")]
+    #[test]
+    fn mapped_listener_accepts_wss_with_default_port() {
+        let url = CommandHandler::mapped_listener_validate_url("wss://example.com/path").unwrap();
+        assert_eq!(url.port_or_known_default(), Some(443));
+        assert_eq!(url.path(), "/path");
+    }
+
+    #[test]
+    fn mapped_listener_rejects_invalid_urls() {
+        assert!(CommandHandler::mapped_listener_validate_url("not a URL").is_err());
+        assert!(CommandHandler::mapped_listener_validate_url("ring://peer-id").is_err());
+    }
+
+    #[test]
+    fn instance_id_and_name_are_mutually_exclusive() {
+        let id = "12345678-1234-1234-1234-123456789abc";
+        let err = Cli::try_parse_from([
+            "easytier-cli",
+            "--instance-id",
+            id,
+            "--instance-name",
+            "mesh",
+            "peer",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+
+        Cli::try_parse_from(["easytier-cli", "--instance-id", id, "peer"]).unwrap();
+        Cli::try_parse_from(["easytier-cli", "--instance-name", "mesh", "peer"]).unwrap();
+    }
+
+    #[test]
+    fn acl_set_parses_all_json_forms() {
+        let acl = serde_json::json!({"acl_v1": {"chains": [{
+            "name": "inbound", "chain_type": 1, "rules": [{"protocol": 3, "action": 1}]
+        }]}});
+        let expected: Acl = serde_json::from_value(acl.clone()).unwrap();
+        for (form, input) in [
+            ("direct", acl.clone()),
+            ("wrapped", serde_json::json!({"acl": acl})),
+            (
+                "request",
+                serde_json::json!({"patch": {"acl": {"acl": acl}}}),
+            ),
+        ] {
+            assert_eq!(parse_acl(&input.to_string()).unwrap(), expected, "{form}");
+        }
+    }
 
     #[test]
     fn dns_commands_parse_and_files_preserve_clear_semantics() {
@@ -848,6 +961,28 @@ records = [
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn overlay_labels_distinguish_local_ring_from_remote_routes() {
+        let mut route = ApiRoute {
+            peer_id: 42,
+            cost: 1,
+            ..Default::default()
+        };
+        assert_eq!(route_display_name(&route), "");
+        assert_eq!(peer_cost(&route, 7), "p2p");
+
+        route
+            .feature_flag
+            .get_or_insert_default()
+            .overlay_owner_peer_id = Some(7);
+        assert_eq!(route_display_name(&route), "overlay-42");
+        assert_eq!(peer_cost(&route, 7), "ring");
+        route.cost = 2;
+        assert_eq!(peer_cost(&route, 8), "relay(2)");
+        route.hostname = "named".into();
+        assert_eq!(route_display_name(&route), "named");
     }
 
     fn credential_route(peer_id: u32, ipv4: &str) -> ApiRoute {
@@ -1962,8 +2097,8 @@ impl<'a> CommandHandler<'a> {
             version: String,
         }
 
-        impl From<PeerRoutePair> for PeerTableItem {
-            fn from(p: PeerRoutePair) -> Self {
+        impl PeerTableItem {
+            fn from_pair(p: &PeerRoutePair, local_peer_id: u32) -> Self {
                 let route = p.route.clone().unwrap_or_default();
                 let lat_ms = if route.cost == 1 {
                     p.get_latency_ms().unwrap_or(0.0)
@@ -1977,8 +2112,8 @@ impl<'a> CommandHandler<'a> {
                         .map(|ip: easytier::proto::common::Ipv4Inet| ip.address.unwrap_or_default())
                         .map(|ip| ip.to_string())
                         .unwrap_or_default(),
-                    hostname: route.hostname.clone(),
-                    cost: cost_to_str(route.cost),
+                    hostname: route_display_name(&route),
+                    cost: peer_cost(&route, local_peer_id),
                     lat_ms: format!("{:.2}", lat_ms),
                     loss_rate: format!("{:.1}%", p.get_loss_rate().unwrap_or(0.0) * 100.0),
                     rx_bytes: format_size(p.get_rx_bytes().unwrap_or(0), humansize::DECIMAL),
@@ -2023,7 +2158,11 @@ impl<'a> CommandHandler<'a> {
         let build_items = |data: &PeerListData| {
             let mut items = Vec::with_capacity(data.peer_routes.len() + 1);
             items.push(PeerTableItem::from(data.node_info.clone()));
-            items.extend(data.peer_routes.iter().cloned().map(Into::into));
+            items.extend(
+                data.peer_routes
+                    .iter()
+                    .map(|pair| PeerTableItem::from_pair(pair, data.node_info.peer_id)),
+            );
             items.sort_by(|a, b| {
                 use std::net::{IpAddr, Ipv4Addr};
 
@@ -2396,7 +2535,7 @@ impl<'a> CommandHandler<'a> {
                 let route = p.route.clone().unwrap_or_default();
                 items.push(RouteTableItem {
                     ipv4: route.ipv4_addr.map(|ip| ip.to_string()).unwrap_or_default(),
-                    hostname: route.hostname.clone(),
+                    hostname: route_display_name(&route),
                     proxy_cidrs: route.proxy_cidrs.clone().join(","),
                     next_hop_ipv4: if route.cost == 1 {
                         "DIRECT".to_string()
@@ -2412,7 +2551,11 @@ impl<'a> CommandHandler<'a> {
                     next_hop_hostname: if route.cost == 1 {
                         "DIRECT".to_string()
                     } else {
-                        next_hop_pair.route.clone().unwrap_or_default().hostname
+                        next_hop_pair
+                            .route
+                            .as_ref()
+                            .map(route_display_name)
+                            .unwrap_or_default()
                     },
                     next_hop_lat: next_hop_pair.get_latency_ms().unwrap_or(0.0),
                     path_len: route.cost,
@@ -2432,7 +2575,8 @@ impl<'a> CommandHandler<'a> {
                         "DIRECT".to_string()
                     } else {
                         next_hop_pair_latency_first
-                            .map(|pair| pair.route.clone().unwrap_or_default().hostname)
+                            .and_then(|pair| pair.route.as_ref())
+                            .map(route_display_name)
                             .unwrap_or_default()
                     },
                     path_latency_lat_first: route.path_latency_latency_first.unwrap_or_default(),
@@ -2476,10 +2620,20 @@ impl<'a> CommandHandler<'a> {
         })
     }
 
-    async fn handle_connector_list(&self) -> Result<(), Error> {
-        let results = self
+    async fn handle_connector_list(&self, peers: &[String]) -> Result<(), Error> {
+        let mut results = self
             .collect_instance_results(|handler| Box::pin(handler.fetch_connector_list()))
             .await?;
+        if !peers.is_empty() {
+            for result in &mut results {
+                result.value.retain(|connector| {
+                    connector
+                        .url
+                        .as_ref()
+                        .is_some_and(|url| peers.contains(&url.url))
+                });
+            }
+        }
         if self.verbose || *self.output_format == OutputFormat::Json {
             return self.print_json_results(results);
         }
@@ -2537,45 +2691,7 @@ impl<'a> CommandHandler<'a> {
             raw.to_string()
         };
 
-        // Try parsing as JSON first, then fallback to TOML if JSON parsing fails.
-        #[derive(serde::Deserialize, Default)]
-        struct AclWrapper {
-            acl: Option<Acl>,
-        }
-
-        // Your JSON file includes a full PatchConfigRequest structure: {"instance": ..., "patch": {"acl": {"acl": ...}}}
-        // Let's support parsing full PatchConfigRequest or patch payload or Acl directly.
-        #[derive(serde::Deserialize, Default)]
-        struct PatchRequestJson {
-            patch: Option<InstanceConfigPatch>,
-        }
-
-        let acl = if let Ok(parsed_req) = serde_json::from_str::<PatchRequestJson>(&text) {
-            parsed_req
-                .patch
-                .and_then(|p| p.acl)
-                .and_then(|a| a.acl)
-                .unwrap_or_default()
-        } else if let Ok(parsed_json) = serde_json::from_str::<AclWrapper>(&text) {
-            parsed_json.acl.unwrap_or_default()
-        } else if let Ok(parsed_json_direct) = serde_json::from_str::<Acl>(&text) {
-            parsed_json_direct
-        } else {
-            // Fallback to TOML
-            #[derive(serde::Deserialize, Default)]
-            struct AclToml {
-                acl: Option<Acl>,
-            }
-            let parsed_toml: AclToml = toml::from_str(&text).with_context(
-                || "failed to parse ACL as either JSON or TOML (expected `[acl.acl_v1]` structure)",
-            )?;
-            parsed_toml.acl.unwrap_or_default()
-        };
-        if acl.is_empty() {
-            anyhow::bail!(
-                "parsed ACL is empty; provide at least one chain or a non-empty group under `[acl.acl_v1]`"
-            );
-        }
+        let acl = parse_acl(&text)?;
 
         // Redact group secrets before any JSON echo so credentials are never
         // written to stdout or captured logs (matches core's dump redaction).
@@ -2725,13 +2841,7 @@ impl<'a> CommandHandler<'a> {
 
     fn mapped_listener_validate_url(url: &str) -> Result<url::Url, Error> {
         let url = url::Url::parse(url)?;
-        if url.scheme() != "tcp" && url.scheme() != "udp" {
-            return Err(anyhow::anyhow!(
-                "Url ({url}) must start with tcp:// or udp://"
-            ));
-        } else if url.port().is_none() {
-            return Err(anyhow::anyhow!("Url ({url}) is missing port num"));
-        }
+        easytier::common::config::mapped_listener_policy().validate(&url)?;
         Ok(url)
     }
 
@@ -2739,13 +2849,10 @@ impl<'a> CommandHandler<'a> {
         &self,
         action: ConfigPatchAction,
         protocol: &str,
-        bind_addr: &str,
-        dst_addr: Option<&str>,
+        bind_addr: SocketAddr,
+        dst_addr: Option<SocketAddr>,
+        comment: Option<String>,
     ) -> Result<(), Error> {
-        let bind_addr: std::net::SocketAddr = bind_addr
-            .parse()
-            .with_context(|| format!("Invalid bind address: {}", bind_addr))?;
-
         let socket_type = match protocol {
             "tcp" => SocketType::Tcp,
             "udp" => SocketType::Udp,
@@ -2758,11 +2865,12 @@ impl<'a> CommandHandler<'a> {
             patch: Some(InstanceConfigPatch {
                 port_forwards: vec![PortForwardPatch {
                     action: action.into(),
-                    cfg: Some(PortForwardConfigPb {
-                        bind_addr: Some(bind_addr.into()),
-                        dst_addr: dst_addr.map(|s| s.parse::<SocketAddr>().unwrap().into()),
-                        socket_type: socket_type.into(),
-                    }),
+                    cfg: Some(PortForwardConfigPb::new(
+                        socket_type,
+                        bind_addr,
+                        dst_addr,
+                        comment,
+                    )),
                 }],
                 ..Default::default()
             }),
@@ -2786,17 +2894,25 @@ impl<'a> CommandHandler<'a> {
         protocol: &str,
         bind_addr: &str,
         dst_addr: Option<&str>,
+        comment: Option<&str>,
     ) -> Result<(), Error> {
         let protocol = protocol.to_string();
-        let bind_addr = bind_addr.to_string();
-        let dst_addr = dst_addr.map(str::to_string);
+        let bind_addr = bind_addr
+            .parse()
+            .with_context(|| format!("Invalid bind address: {bind_addr}"))?;
+        let dst_addr = dst_addr
+            .map(|addr| {
+                addr.parse()
+                    .with_context(|| format!("Invalid destination address: {addr}"))
+            })
+            .transpose()?;
+        let comment = comment.map(str::to_owned);
         self.apply_to_instances(|handler| {
             let protocol = protocol.clone();
-            let bind_addr = bind_addr.clone();
-            let dst_addr = dst_addr.clone();
+            let comment = comment.clone();
             Box::pin(async move {
                 handler
-                    .apply_port_forward_modify(action, &protocol, &bind_addr, dst_addr.as_deref())
+                    .apply_port_forward_modify(action, &protocol, bind_addr, dst_addr, comment)
                     .await
             })
         })
@@ -2816,6 +2932,7 @@ impl<'a> CommandHandler<'a> {
             protocol: String,
             bind_addr: String,
             dst_addr: String,
+            comment: String,
         }
 
         self.print_results(&results, |response| {
@@ -2823,19 +2940,17 @@ impl<'a> CommandHandler<'a> {
                 .cfgs
                 .iter()
                 .cloned()
-                .map(|rule| PortForwardTableItem {
-                    protocol: format!(
-                        "{:?}",
-                        SocketType::try_from(rule.socket_type).unwrap_or(SocketType::Tcp)
-                    ),
-                    bind_addr: rule
-                        .bind_addr
-                        .map(|addr| addr.to_string())
-                        .unwrap_or_default(),
-                    dst_addr: rule
-                        .dst_addr
-                        .map(|addr| addr.to_string())
-                        .unwrap_or_default(),
+                .map(|rule| {
+                    let (bind_addr, dst_addr) = rule.socket_addrs();
+                    PortForwardTableItem {
+                        comment: rule.comment.unwrap_or_default(),
+                        protocol: format!(
+                            "{:?}",
+                            SocketType::try_from(rule.socket_type).unwrap_or(SocketType::Tcp)
+                        ),
+                        bind_addr: bind_addr.to_string(),
+                        dst_addr: dst_addr.to_string(),
+                    }
                 })
                 .collect();
 
@@ -3881,11 +3996,7 @@ async fn main() -> Result<(), Error> {
     rust_i18n::set_locale(&locale);
     let cli = Cli::parse();
 
-    let client = runtime_rpc_client(
-        format!("tcp://{}:{}", cli.rpc_portal.ip(), cli.rpc_portal.port())
-            .parse()
-            .unwrap(),
-    );
+    let client = runtime_rpc_client(format!("tcp://{}", cli.rpc_portal).parse().unwrap());
     let handler = CommandHandler {
         client: Arc::new(tokio::sync::Mutex::new(client)),
         verbose: cli.verbose,
@@ -3927,11 +4038,8 @@ async fn main() -> Result<(), Error> {
                     .await?;
                 println!("connector remove applied to selected instance(s): {url}");
             }
-            Some(ConnectorSubCommand::List) => {
-                handler.handle_connector_list().await?;
-            }
-            None => {
-                handler.handle_connector_list().await?;
+            Some(ConnectorSubCommand::List) | None => {
+                handler.handle_connector_list(&conn_args.peers).await?;
             }
         },
         SubCommand::MappedListener(mapped_listener_args) => {
@@ -3979,7 +4087,7 @@ async fn main() -> Result<(), Error> {
                 }
             })
             .await
-            .unwrap();
+            .context("STUN probe timed out after 25 seconds")?;
         }
         SubCommand::PeerCenter => {
             handler.handle_peer_center().await?;
@@ -4163,6 +4271,7 @@ async fn main() -> Result<(), Error> {
                 protocol,
                 bind_addr,
                 dst_addr,
+                comment,
             }) => {
                 handler
                     .handle_port_forward_modify(
@@ -4170,6 +4279,7 @@ async fn main() -> Result<(), Error> {
                         protocol,
                         bind_addr,
                         Some(dst_addr),
+                        comment.as_deref(),
                     )
                     .await?;
             }
@@ -4184,6 +4294,7 @@ async fn main() -> Result<(), Error> {
                         protocol,
                         bind_addr,
                         dst_addr.as_deref(),
+                        None,
                     )
                     .await?;
             }

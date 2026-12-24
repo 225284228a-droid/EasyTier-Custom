@@ -3,6 +3,7 @@ import { Button, ConfirmPopup, Divider, IftaLabel, Menu, Message, Select, Tag, u
 import { computed, onMounted, onUnmounted, Ref, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import * as Api from '../modules/api';
+import { isTauriRuntime, openTomlFile, saveTomlFile } from '../modules/desktopFile';
 import * as Utils from '../modules/utils';
 import * as NetworkTypes from '../types/network';
 import { type MenuItem } from 'primevue/menuitem';
@@ -33,7 +34,7 @@ const toast = useToast();
 
 /** Best-effort extraction of a readable message from a REST/RPC error. */
 const formatError = (e: any): string => {
-    const data = e?.response?.data ?? e;
+    const data = e?.response?.data ?? e?.message ?? e;
     if (typeof data === 'string') {
         return data;
     }
@@ -41,7 +42,7 @@ const formatError = (e: any): string => {
         return data.message;
     }
     try {
-        return JSON.stringify(data);
+        return JSON.stringify(data) ?? String(data);
     } catch {
         return String(data);
     }
@@ -49,6 +50,9 @@ const formatError = (e: any): string => {
 const showError = (detail: string) => toast.add({ severity: 'error', summary: t('web.common.error'), detail, life: 5000 });
 
 const configFile = ref();
+// Native open/save dialogs share a single callback slot on iOS, so only one
+// import/export dialog may be in flight at a time.
+const nativeDialogPending = ref(false);
 
 const curNetworkInfo = ref<NetworkTypes.NetworkInstance | null>(null);
 
@@ -179,14 +183,14 @@ const networkIsDisabled = computed(() => {
 const showForm = computed(() => creating.value || (!!selectedInstanceId.value && (editing.value || networkIsDisabled.value)));
 const needShowNetworkStatus = computed(() => !!selectedInstanceId.value && !showForm.value);
 
-const openEditor = async () => {
+const openEditor = async (errorPrefix = '') => {
     const selected = selectedInstanceId.value?.uuid;
     if (!selected) return;
     const context = requestContext();
     try {
         await editor.open(configStore(), selected);
     } catch (error) {
-        if (context.current() && selectedInstanceId.value?.uuid === selected) showError(formatError(error));
+        if (context.current() && selectedInstanceId.value?.uuid === selected) showError(errorPrefix + formatError(error));
     }
 };
 
@@ -346,7 +350,7 @@ const editNetwork = async () => {
         showError('No network instance selected');
         return;
     }
-    await openEditor();
+    await openEditor('Failed to edit network, error: ');
     if (editor.base.value?.instanceId === selected) editing.value = true;
 }
 
@@ -410,6 +414,12 @@ const exportConfig = async () => {
         return;
     }
 
+    const native = isTauriRuntime();
+    if (native) {
+        if (nativeDialogPending.value) return;
+        nativeDialogPending.value = true;
+    }
+
     try {
         const document = await configStore().load(selected);
         let toml = document.toml;
@@ -419,15 +429,19 @@ const exportConfig = async () => {
             if (generated.error) throw { response: { data: generated.error } };
             toml = generated.toml_config ?? '';
         }
-        exportTomlFile(toml, selected + '.toml');
+        if (native) {
+            const savedPath = await saveTomlFile(selected + '.toml', toml);
+            if (!savedPath) return;
+            toast.add({ severity: 'success', summary: t("web.common.success"), detail: t("web.device_management.config_exported"), life: 2000 });
+        } else {
+            exportTomlFile(toml, selected + '.toml');
+        }
     } catch (e: any) {
         console.error(e);
         showError('Failed to export network config, error: ' + formatError(e));
+    } finally {
+        if (native) nativeDialogPending.value = false;
     }
-}
-
-const importConfig = () => {
-    configFile.value.click();
 }
 
 const replaceFormConfig = (config: NetworkTypes.NetworkConfig) => {
@@ -436,6 +450,40 @@ const replaceFormConfig = (config: NetworkTypes.NetworkConfig) => {
     config.instance_id = target.instance_id;
     if (creating.value) newNetworkConfig.value = config;
     else editor.draft.value = config;
+}
+
+const applyImportedConfig = async (tomlConfig: string) => {
+    const resp = await props.api.parse_config(tomlConfig);
+    if (resp.error) {
+        throw resp.error;
+    }
+
+    const config = resp.config;
+    if (!config) return;
+
+    replaceFormConfig(config);
+    toast.add({ severity: 'success', summary: 'Import Success', detail: "Config file import success", life: 2000 });
+}
+
+const importConfig = async () => {
+    if (!isTauriRuntime()) {
+        configFile.value.click();
+        return;
+    }
+
+    if (nativeDialogPending.value) return;
+    nativeDialogPending.value = true;
+
+    try {
+        const tomlConfig = await openTomlFile();
+        if (!tomlConfig) return;
+        await applyImportedConfig(tomlConfig);
+    } catch (error) {
+        console.error(error);
+        toast.add({ severity: 'error', summary: 'Error', detail: 'Config file import error: ' + formatError(error), life: 2000 });
+    } finally {
+        nativeDialogPending.value = false;
+    }
 }
 
 const handleFileUpload = (event: Event) => {
@@ -447,15 +495,9 @@ const handleFileUpload = (event: Event) => {
         try {
             let tomlConfig = e.target?.result?.toString();
             if (!tomlConfig) return;
-            const resp = await props.api.parse_config(tomlConfig);
-            if (resp.error) {
-                throw resp.error;
-            }
-            if (!resp.config) return;
-            replaceFormConfig(resp.config);
-            toast.add({ severity: 'success', summary: 'Import Success', detail: "Config file import success", life: 2000 });
+            await applyImportedConfig(tomlConfig);
         } catch (error) {
-            toast.add({ severity: 'error', summary: 'Error', detail: 'Config file parse error: ' + error, life: 2000 });
+            toast.add({ severity: 'error', summary: 'Error', detail: 'Config file parse error: ' + formatError(error), life: 2000 });
         }
         configFile.value.value = null;
     }
@@ -544,6 +586,7 @@ const actionMenu: Ref<MenuItem[]> = ref([
     {
         label: () => t('web.device_management.export_config'),
         icon: 'pi pi-download',
+        disabled: () => nativeDialogPending.value,
         command: () => exportConfig()
     },
     {
@@ -710,7 +753,7 @@ const editorMerged = editor.merged;
                         :label="t('web.device_management.edit_as_file')" iconPos="left" severity="secondary"
                         :disabled="fileEditorDisabled" />
                     <Button @click="importConfig" icon="pi pi-upload" :label="t('web.device_management.import_config')"
-                        iconPos="left" severity="help" :disabled="busy || !formConfig" />
+                        iconPos="left" severity="help" :disabled="busy || !formConfig || nativeDialogPending" />
                     <Button @click="saveKeepingState" icon="pi pi-save"
                         :label="t('web.device_management.save_config')" severity="secondary"
                         :disabled="busy || !formConfig || !!editorRemote || (!creating && !editorDirty)" />
@@ -735,7 +778,7 @@ const editorMerged = editor.merged;
                     </div>
                 </Message>
 
-                <Config :cur-network="formConfig" :config-invalid="!formConfig || busy || !!editorRemote"
+                <Config :derp-map-api="api" :cur-network="formConfig" :config-invalid="!formConfig || busy || !!editorRemote"
                     :runtime-capabilities="runtimeCapabilities"
                     :lockable="props.lockedInstances !== undefined && !!instanceId"
                     :advanced-locked="!!instanceId && !!props.lockedInstances?.includes(instanceId)"

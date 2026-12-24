@@ -19,10 +19,11 @@ use crate::{
     connectivity::stun::{StunInfoProvider, StunSocketMapper},
     connectivity::{
         LocalListenerUrls,
+        dial::{ClientDial, IpTransport},
         protocol::{
             ClientProtocolUpgrader, ProtocolTransport, protocol_transport, protocol_uses_udp,
         },
-        transport::{self, ConnectedTransport, UdpSessionMode},
+        transport::{ConnectedTransport, UdpSessionMode},
     },
     foundation::expiring_set::ExpiringSet,
     foundation::task::{PeerTaskLauncher, PeerTaskManager},
@@ -63,6 +64,7 @@ mod udp;
 const DIRECT_CONNECTOR_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(300);
 const INVALID_SERVICE_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(3600);
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const DIRECT_CONNECT_FALLBACK_DELAY: Duration = Duration::from_millis(200);
 const DIRECT_TASK_LOOP_INTERVAL_MS: u64 = 5000;
 const MAX_IPV6_HOLE_PUNCH_CONNECTOR_ADDRS: usize = 16;
 const MAX_UDP_HOLE_PUNCH_CONNECTOR_ADDRS: usize = 16;
@@ -558,23 +560,72 @@ where
             use_disguise_protocols,
         )
         .peekable();
+        let interface_ipv4s: HashSet<Ipv4Addr> = ip_list
+            .interface_ipv4s
+            .iter()
+            .copied()
+            .map(Ipv4Addr::from)
+            .collect();
+
         while let Some(listener) = available_listeners.peek() {
-            let mut tasks = JoinSet::new();
+            if self.connection_satisfies_policy(dst_peer_id, peer_policy_opt) {
+                return Ok(());
+            }
+
             let current_scheme = listener.scheme().to_owned();
+            let mut candidates = Vec::new();
+            let mut tasks = JoinSet::new();
+            let mut domain_listeners = Vec::new();
             while available_listeners
                 .peek()
                 .is_some_and(|listener| listener.scheme() == current_scheme)
             {
                 let listener = available_listeners.next().expect("listener should exist");
+                if matches!(listener.host(), Some(Host::Domain(host)) if host.parse::<IpAddr>().is_err())
+                {
+                    domain_listeners.push(listener);
+                    continue;
+                }
+                self.collect_direct_connect_candidates(&ip_list, &listener, &mut candidates)
+                    .await;
+            }
+            self.listener_blacklist.cleanup();
+            let prefer_interface = candidates.iter().any(|url| {
+                is_interface_candidate(url, &interface_ipv4s)
+                    && !self
+                        .listener_blacklist
+                        .contains(&ListenerBlacklistKey(dst_peer_id, url.to_string()))
+            });
+            let fallback_at = prefer_interface
+                .then(|| crate::foundation::time::Instant::now() + DIRECT_CONNECT_FALLBACK_DELAY);
+            self.spawn_direct_connect_tasks(
+                dst_peer_id,
+                candidates,
+                &interface_ipv4s,
+                fallback_at,
+                use_disguise_opt,
+                use_disguise_protocols,
+                &mut tasks,
+            );
+            // Slow DNS must not hold numeric candidates outside the window.
+            // Domains are fallback candidates because their eventual dial can
+            // resolve to a different address than this observation.
+            for listener in domain_listeners {
+                if self.connection_satisfies_policy(dst_peer_id, peer_policy_opt) {
+                    break;
+                }
+                let mut candidates = Vec::new();
+                self.collect_direct_connect_candidates(&ip_list, &listener, &mut candidates)
+                    .await;
                 self.spawn_direct_connect_tasks(
                     dst_peer_id,
-                    &ip_list,
-                    &listener,
+                    candidates,
+                    &interface_ipv4s,
+                    fallback_at,
                     use_disguise_opt,
                     use_disguise_protocols,
                     &mut tasks,
-                )
-                .await;
+                );
             }
             let _ = tasks.join_all().await;
             if self.connection_satisfies_policy(dst_peer_id, peer_policy_opt) {
@@ -585,14 +636,42 @@ where
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn spawn_direct_connect_tasks(
+    fn spawn_direct_connect_tasks(
         self: &Arc<Self>,
         dst_peer_id: PeerId,
-        ip_list: &GetIpListResponse,
-        listener: &Url,
+        candidates: Vec<Url>,
+        interface_ipv4s: &HashSet<Ipv4Addr>,
+        fallback_at: Option<crate::foundation::time::Instant>,
         use_disguise_opt: Option<bool>,
         use_disguise_protocols: bool,
         tasks: &mut JoinSet<anyhow::Result<()>>,
+    ) {
+        for url in candidates {
+            let delay_until =
+                fallback_at.filter(|_| !is_interface_candidate(&url, interface_ipv4s));
+            let data = self.clone();
+            tasks.spawn(async move {
+                if let Some(deadline) = delay_until {
+                    crate::foundation::time::sleep_until(deadline).await;
+                }
+                // The existing URL guard skips dialing if another candidate
+                // authenticated during the interface candidate's head start.
+                data.try_connect_to_url(
+                    dst_peer_id,
+                    url.to_string(),
+                    use_disguise_opt,
+                    use_disguise_protocols,
+                )
+                .await
+            });
+        }
+    }
+
+    async fn collect_direct_connect_candidates(
+        self: &Arc<Self>,
+        ip_list: &GetIpListResponse,
+        listener: &Url,
+        candidates: &mut Vec<Url>,
     ) {
         let Ok(mut addrs) = resolve_mapped_listener_addrs(
             listener,
@@ -631,13 +710,7 @@ where
                     }
                     let mut url = listener.clone();
                     if url.set_ip_host(target.ip()).is_ok() {
-                        tasks.spawn(Self::try_connect_to_url(
-                            self.clone(),
-                            dst_peer_id,
-                            url.to_string(),
-                            use_disguise_opt,
-                            use_disguise_protocols,
-                        ));
+                        candidates.push(url);
                     }
                 }
             }
@@ -645,16 +718,10 @@ where
                 if (!socket_addr.ip().is_loopback() || self.options.testing)
                     && !should_deny_target(&SocketAddr::V4(socket_addr)) =>
             {
-                tasks.spawn(Self::try_connect_to_url(
-                    self.clone(),
-                    dst_peer_id,
-                    listener.to_string(),
-                    use_disguise_opt,
-                    use_disguise_protocols,
-                ));
+                candidates.push(listener.clone());
             }
             Some(SocketAddr::V6(socket_addr)) if socket_addr.ip().is_unspecified() => {
-                let mut candidates = HashSet::new();
+                let mut ipv6_candidates = HashSet::new();
                 for ip in ip_list
                     .interface_ipv6s
                     .iter()
@@ -662,23 +729,17 @@ where
                     .map(|ip| Ipv6Addr::from(*ip))
                 {
                     if self.is_usable_public_ipv6(&ip).await {
-                        candidates.insert(ip);
+                        ipv6_candidates.insert(ip);
                     }
                 }
-                for ip in candidates {
+                for ip in ipv6_candidates {
                     let target = SocketAddr::new(IpAddr::V6(ip), socket_addr.port());
                     if should_deny_target(&target) {
                         continue;
                     }
                     let mut url = listener.clone();
                     if url.set_ip_host(target.ip()).is_ok() {
-                        tasks.spawn(Self::try_connect_to_url(
-                            self.clone(),
-                            dst_peer_id,
-                            url.to_string(),
-                            use_disguise_opt,
-                            use_disguise_protocols,
-                        ));
+                        candidates.push(url);
                     }
                 }
             }
@@ -694,13 +755,7 @@ where
                 if (!socket_addr.ip().is_loopback() || self.options.testing)
                     && !should_deny_target(&SocketAddr::V6(socket_addr)) =>
             {
-                tasks.spawn(Self::try_connect_to_url(
-                    self.clone(),
-                    dst_peer_id,
-                    listener.to_string(),
-                    use_disguise_opt,
-                    use_disguise_protocols,
-                ));
+                candidates.push(listener.clone());
             }
             _ => {}
         }
@@ -733,7 +788,7 @@ where
                 return Ok(());
             }
             let result = self
-                .connect_to_url_once(dst_peer_id, &url, use_disguise_protocols)
+                .connect_to_url_once_with_policy(dst_peer_id, &url, use_disguise_protocols)
                 .await;
             if result.is_ok() || connected() {
                 return Ok(());
@@ -755,7 +810,13 @@ where
         unreachable!("direct URL retry loop must return")
     }
 
-    async fn connect_to_url_once(
+    #[cfg(test)]
+    async fn connect_to_url_once(&self, dst_peer_id: PeerId, raw_url: &str) -> anyhow::Result<()> {
+        self.connect_to_url_once_with_policy(dst_peer_id, raw_url, false)
+            .await
+    }
+
+    async fn connect_to_url_once_with_policy(
         &self,
         dst_peer_id: PeerId,
         raw_url: &str,
@@ -844,50 +905,13 @@ where
             Vec::new()
         };
         crate::foundation::time::timeout(DIRECT_CONNECT_TIMEOUT, async {
-            let connected = match transport {
-                DirectTransport::Tcp(purpose) => ConnectedTransport::Tcp(
-                    transport::connect_tcp(
-                        self.host.clone(),
-                        remote_addr,
-                        bind_addrs,
-                        self.options.tcp_bind.clone(),
-                        purpose,
-                    )
-                    .await?,
-                ),
-                DirectTransport::Udp(mode @ UdpSessionMode::Classified(_)) => {
-                    let protocol = self.protocol.clone();
-                    let tunnel = transport::connect_udp_with(
-                        self.host.clone(),
-                        remote_addr,
-                        bind_addrs,
-                        self.options.udp_bind.clone(),
-                        mode,
-                        move |session| {
-                            let protocol = protocol.clone();
-                            let url = url.clone();
-                            async move {
-                                protocol
-                                    .upgrade_client(ConnectedTransport::Udp(session), url)
-                                    .await
-                            }
-                        },
-                    )
-                    .await?;
-                    return self.admit(tunnel, dst_peer_id).await;
-                }
-                DirectTransport::Udp(mode) => ConnectedTransport::Udp(
-                    transport::connect_udp(
-                        self.host.clone(),
-                        remote_addr,
-                        bind_addrs,
-                        self.options.udp_bind.clone(),
-                        mode,
-                    )
-                    .await?,
-                ),
+            let transport = match transport {
+                DirectTransport::Tcp(purpose) => IpTransport::Tcp(purpose, &self.options.tcp_bind),
+                DirectTransport::Udp(mode) => IpTransport::Udp(mode, &self.options.udp_bind),
             };
-            let tunnel = self.protocol.upgrade_client(connected, url).await?;
+            let tunnel = ClientDial::new(self.host.clone(), self.protocol.as_ref())
+                .connect(transport, remote_addr, bind_addrs, url)
+                .await?;
             self.admit(tunnel, dst_peer_id).await
         })
         .await?
@@ -934,6 +958,21 @@ where
         dst_peer_id: PeerId,
         url: &Url,
     ) -> anyhow::Result<(PeerId, PeerConnId)> {
+        let default_port = mapped_listener_port(url)
+            .ok_or_else(|| anyhow::anyhow!("listener has no port: {url}"))?;
+        let remote_addr = resolve_remote_addr(
+            self.peer_manager.as_ref(),
+            self.host.as_ref(),
+            self.dns.as_ref(),
+            url,
+            default_port,
+            self.options
+                .udp_bind
+                .context
+                .clone()
+                .with_ip_version(IpVersion::V6),
+        )
+        .await?;
         let socket = self
             .host
             .bind_udp(
@@ -963,7 +1002,6 @@ where
                 .remote_send_udp_hole_punch_packet(dst_peer_id, connector_addrs, preferred_src, url)
                 .await;
         }
-        let remote_addr = resolve_literal_url(url, IpVersion::V6)?;
         let connected =
             udp::connect_with_socket(self.host.clone(), socket, remote_addr, url).await?;
         let tunnel = self
@@ -1417,6 +1455,13 @@ fn resolve_literal_url(url: &Url, ip_version: IpVersion) -> anyhow::Result<Socke
     }
 }
 
+fn is_interface_candidate(url: &Url, interface_ipv4s: &HashSet<Ipv4Addr>) -> bool {
+    // Non-special schemes such as tcp can expose an IPv4 literal as a domain.
+    url.host_str()
+        .and_then(|host| host.parse::<Ipv4Addr>().ok())
+        .is_some_and(|ip| interface_ipv4s.contains(&ip))
+}
+
 fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     !ip.is_private()
         && !ip.is_loopback()
@@ -1427,8 +1472,22 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod scheduling;
+
+    use std::sync::atomic::Ordering;
+
     use super::*;
     use crate::config::P2pPolicyFlags;
+    use crate::{
+        config::{IpPrefix, peers::PeerRuntimeSnapshot},
+        connectivity::NoLocalListeners,
+        host::{
+            packet::host_packet_channel,
+            testkit::{TestDns, TestHost, TestTcpSocket, TestUdpSocket},
+        },
+        peers::peer_manager::PortablePeerManagerConfig,
+        proto::common::StunInfo,
+    };
 
     #[derive(Default)]
     struct FailingDialHost {
@@ -1696,7 +1755,50 @@ mod tests {
         assert_eq!(decoded.listeners, official.listeners);
         assert!(decoded.udp_http3_listeners.is_empty());
     }
-    use crate::connectivity::NoLocalListeners;
+
+    struct UnusedStunAndProtocol;
+
+    #[async_trait]
+    impl StunInfoProvider for UnusedStunAndProtocol {
+        fn get_stun_info(&self) -> StunInfo {
+            StunInfo::default()
+        }
+
+        async fn get_udp_port_mapping(&self, _local_port: u16) -> anyhow::Result<SocketAddr> {
+            anyhow::bail!("unused")
+        }
+
+        async fn get_tcp_port_mapping(&self, _local_port: u16) -> anyhow::Result<SocketAddr> {
+            anyhow::bail!("unused")
+        }
+
+        fn update_stun_info(&self) {}
+    }
+
+    #[async_trait]
+    impl StunSocketMapper<TestUdpSocket> for UnusedStunAndProtocol {
+        async fn get_udp_port_mapping_with_socket(
+            &self,
+            _socket: Arc<TestUdpSocket>,
+        ) -> anyhow::Result<SocketAddr> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    #[async_trait]
+    impl ClientProtocolUpgrader<TestTcpSocket> for UnusedStunAndProtocol {
+        fn supports_scheme(&self, _scheme: &str) -> bool {
+            true
+        }
+
+        async fn upgrade_client(
+            &self,
+            _connected: ConnectedTransport<TestTcpSocket>,
+            _requested_url: Url,
+        ) -> anyhow::Result<Box<dyn Tunnel>> {
+            anyhow::bail!("unused")
+        }
+    }
 
     impl<H> DirectConnectorRpcHandler<H>
     where
@@ -1780,6 +1882,48 @@ mod tests {
         let (_, addrs, _) = connector_addrs_from_request(request).unwrap();
         assert_eq!(addrs.len(), MAX_UDP_HOLE_PUNCH_CONNECTOR_ADDRS);
         assert_eq!(addrs[0], SocketAddr::from(([127, 0, 0, 1], 1)));
+    }
+
+    #[tokio::test]
+    async fn public_ipv6_udp_refuses_easytier_managed_local_source() {
+        // TestHost reports [::1] as the local source for every IPv6 remote.
+        let mut runtime = PeerRuntimeSnapshot::default().runtime;
+        runtime.core.routes.ipv6 = Some(IpPrefix::new("::1".parse().unwrap(), 128).unwrap());
+        let (packet_tx, _packet_rx) = host_packet_channel();
+        let peer_manager = Arc::new(
+            PeerManagerCore::new_portable_for_test(
+                PortablePeerManagerConfig::new(runtime),
+                packet_tx,
+            )
+            .unwrap(),
+        );
+        let host = Arc::new(TestHost::default());
+        let unused = Arc::new(UnusedStunAndProtocol);
+        let data = DirectConnectorData {
+            peer_manager,
+            host: host.clone(),
+            protected_tcp_ports: Arc::default(),
+            stun: unused.clone(),
+            running_listeners: Arc::new(NoLocalListeners),
+            dns: Arc::new(TestDns),
+            protocol: unused,
+            options: DirectConnectorOptions::default(),
+            listener_blacklist: ExpiringSet::default(),
+            peer_blacklist: ExpiringSet::default(),
+        };
+
+        let error = data
+            .connect_public_ipv6(2, &"udp://[2001:db8::2]:11010".parse().unwrap())
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("refusing overlay-backed underlay connection"),
+            "{error:#}"
+        );
+        assert_eq!(host.udp_binds.load(Ordering::Relaxed), 0);
     }
 
     #[test]

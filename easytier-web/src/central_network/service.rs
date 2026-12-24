@@ -100,8 +100,7 @@ pub struct NetworkSettings {
     #[serde(default)]
     pub peer_urls: Vec<String>,
     pub virtual_cidr: Option<String>,
-    #[serde(default)]
-    pub secure_mode: bool,
+    pub secure_mode: Option<bool>,
 }
 
 impl NetworkSettings {
@@ -450,7 +449,7 @@ impl CentralNetworkService {
             network_secret,
             mode,
             virtual_cidr: settings.virtual_cidr,
-            secure_mode: settings.secure_mode,
+            secure_mode: settings.secure_mode.unwrap_or(false),
             disable_encryption: false,
             encryption_algorithm: None,
             members: Vec::new(),
@@ -508,7 +507,7 @@ impl CentralNetworkService {
             }
         }
         intent.virtual_cidr = request.settings.virtual_cidr;
-        intent.secure_mode = request.settings.secure_mode;
+        intent.secure_mode = request.settings.secure_mode.unwrap_or(intent.secure_mode);
         if let Some(secret) = request
             .network_secret
             .map(normalize_network_secret)
@@ -672,6 +671,11 @@ impl CentralNetworkService {
             return Err(CentralNetworkServiceError::Invalid(
                 "only temporary members can be added; create the network on the device instead"
                     .into(),
+            ));
+        }
+        if request.temporary && intent.mode.has_derp_peer() {
+            return Err(CentralNetworkServiceError::Invalid(
+                "temporary members are not supported for DERP networks".into(),
             ));
         }
         if request.temporary && !intent.secure_mode {
@@ -840,6 +844,11 @@ impl CentralNetworkService {
     ) -> Result<NetworkCredentialInfo, CentralNetworkServiceError> {
         let _mutation = self.lock_mutations(user_id).await;
         let mut intent = self.load(user_id, network_id).await?;
+        if intent.mode.has_derp_peer() {
+            return Err(CentralNetworkServiceError::Invalid(
+                "credentials are not supported for DERP networks".into(),
+            ));
+        }
         if !intent.secure_mode {
             return Err(CentralNetworkServiceError::Invalid(
                 "credentials require secure mode".into(),
@@ -1751,7 +1760,7 @@ mod tests {
             public_server_url: None,
             peer_urls: Vec::new(),
             virtual_cidr: Some("10.88.0.0/24".to_owned()),
-            secure_mode: true,
+            secure_mode: Some(true),
         }
     }
 
@@ -2543,6 +2552,162 @@ mod tests {
             Err(CentralNetworkServiceError::Invalid(message))
                 if message.contains("Gateway runtime is disabled")
         ));
+    }
+
+    #[tokio::test]
+    async fn temporary_members_are_rejected_for_derp_networks() {
+        let (service, user_id, _) = service().await;
+        let device_id = Uuid::new_v4();
+        register_device(&service, user_id, device_id).await;
+        let network = service
+            .create_network(
+                user_id,
+                NetworkSettings {
+                    display_name: "DERP network".to_owned(),
+                    network_name: Some("derp-network".to_owned()),
+                    networking_method: "Manual".to_owned(),
+                    public_server_url: None,
+                    peer_urls: vec!["derp://relay.example.com".to_owned()],
+                    virtual_cidr: Some("10.88.0.0/24".to_owned()),
+                    secure_mode: Some(true),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let network_id = Uuid::parse_str(&network.network_id).unwrap();
+
+        assert!(matches!(
+            service
+                .add_members(
+                    user_id,
+                    network_id,
+                    AddMembersReq {
+                        device_ids: vec![device_id.to_string()],
+                        temporary: true,
+                        ttl_seconds: Some(300),
+                    },
+                )
+                .await,
+            Err(CentralNetworkServiceError::Invalid(message))
+                if message.contains("not supported for DERP networks")
+        ));
+
+        let intent = service
+            .db
+            .load_central_network_intent(user_id, network_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(intent.members.is_empty());
+        assert!(intent.credentials.is_empty());
+    }
+
+    #[tokio::test]
+    async fn credentials_are_rejected_for_derp_networks() {
+        let (service, user_id, _) = service().await;
+        let network = service
+            .create_network(
+                user_id,
+                NetworkSettings {
+                    display_name: "DERP network".to_owned(),
+                    network_name: Some("derp-network".to_owned()),
+                    networking_method: "Manual".to_owned(),
+                    public_server_url: None,
+                    peer_urls: vec!["derp://relay.example.com".to_owned()],
+                    virtual_cidr: Some("10.88.0.0/24".to_owned()),
+                    secure_mode: Some(true),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let network_id = Uuid::parse_str(&network.network_id).unwrap();
+
+        assert!(matches!(
+            service
+                .generate_credential(
+                    user_id,
+                    network_id,
+                    GenerateCredentialReq {
+                        ttl_seconds: 3600,
+                        credential_id: None,
+                        reusable: true,
+                    },
+                )
+                .await,
+            Err(CentralNetworkServiceError::Invalid(message))
+                if message.contains("not supported for DERP networks")
+        ));
+
+        let intent = service
+            .db
+            .load_central_network_intent(user_id, network_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(intent.credentials.is_empty());
+    }
+
+    #[tokio::test]
+    async fn updating_network_to_derp_rejects_existing_credentials() {
+        let (service, user_id, _) = service().await;
+        let network = service
+            .create_network(user_id, standalone_settings(), None)
+            .await
+            .unwrap();
+        let network_id = Uuid::parse_str(&network.network_id).unwrap();
+        let credential = service
+            .generate_credential(
+                user_id,
+                network_id,
+                GenerateCredentialReq {
+                    ttl_seconds: 3600,
+                    credential_id: None,
+                    reusable: true,
+                },
+            )
+            .await
+            .unwrap();
+        let before = service.load(user_id, network_id).await.unwrap();
+        let mut settings = standalone_settings();
+        settings.networking_method = "Manual".to_owned();
+        settings.peer_urls = vec!["derp://relay.example.com".to_owned()];
+
+        assert!(matches!(
+            service
+                .update_network(
+                    user_id,
+                    network_id,
+                    UpdateNetworkReq {
+                        settings: settings.clone(),
+                        network_secret: None,
+                    },
+                )
+                .await,
+            Err(CentralNetworkServiceError::Invalid(message))
+                if message.contains("credentials are not supported for DERP networks")
+        ));
+        assert_eq!(service.load(user_id, network_id).await.unwrap(), before);
+
+        service
+            .revoke_credential(user_id, network_id, &credential.credential_id)
+            .await
+            .unwrap();
+        let updated = service
+            .update_network(
+                user_id,
+                network_id,
+                UpdateNetworkReq {
+                    settings,
+                    network_secret: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.networking_method, "Manual");
+        assert_eq!(updated.peer_urls, vec!["derp://relay.example.com"]);
+        assert!(updated.secure_mode);
     }
 
     #[tokio::test]

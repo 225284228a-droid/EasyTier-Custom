@@ -1,71 +1,439 @@
-use std::{pin::Pin, time::Duration};
+use std::{
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 
 use futures::SinkExt;
 use tokio::{
-    sync::mpsc::{Receiver, Sender, channel, error::TrySendError},
+    sync::{
+        OwnedSemaphorePermit, Semaphore,
+        mpsc::{Receiver, Sender, channel, error::TrySendError},
+    },
     task::JoinHandle,
 };
 
 use crate::{
-    foundation::time::timeout,
-    packet::ZCPacket,
+    foundation::time::{Instant, timeout},
+    packet::{PacketType, ZCPacket},
+    peers::traffic_metrics::{TrafficKind, traffic_kind},
     proto::common::TunnelInfo,
     tunnel::{Tunnel, TunnelError, ZCPacketSink, ZCPacketStream},
 };
 
+const ORDINARY_QUEUE_CAPACITY: usize = 32;
+pub(crate) const NETWORK_QUEUE_SLOTS: usize = 480;
+
+#[cfg(feature = "test-utils")]
+thread_local! {
+    static QUEUE_CLOCK: std::cell::Cell<fn() -> Instant> = const { std::cell::Cell::new(Instant::now) };
+}
+
+/// Override only packet age on a current-thread test runtime, including its spawned writers.
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+#[must_use]
+pub fn use_queue_clock_for_test(now: fn() -> Instant) -> impl Drop {
+    let previous = QUEUE_CLOCK.replace(now);
+    guarden::guard::ContextGuard::new(previous, |clock| QUEUE_CLOCK.set(clock))
+}
+
+fn queue_now() -> Instant {
+    #[cfg(feature = "test-utils")]
+    {
+        QUEUE_CLOCK.get()()
+    }
+    #[cfg(not(feature = "test-utils"))]
+    Instant::now()
+}
+
+pub(crate) struct QueuedPacket {
+    pub(crate) packet: ZCPacket,
+    _slot: Option<OwnedSemaphorePermit>,
+    enqueued_at: Option<Instant>,
+}
+
+pub(crate) fn is_heartbeat(packet: &ZCPacket) -> bool {
+    packet.peer_manager_header().is_some_and(|header| {
+        header.packet_type == PacketType::Ping as u8 || header.packet_type == PacketType::Pong as u8
+    })
+}
+
+fn can_expire(packet: &ZCPacket) -> bool {
+    let Some(header) = packet.peer_manager_header() else {
+        return false;
+    };
+    if header.packet_type == PacketType::ForeignNetworkPacket as u8 {
+        return !header.is_encrypted()
+            && packet
+                .foreign_network_inner_packet_type()
+                .is_some_and(|kind| traffic_kind(kind) == TrafficKind::Data);
+    }
+    traffic_kind(header.packet_type) == TrafficKind::Data
+}
+
 #[derive(Clone)]
-pub struct MpscTunnelSender(Sender<ZCPacket>);
+pub struct MpscTunnelSender {
+    sender: Sender<QueuedPacket>,
+    heartbeat: Option<Sender<QueuedPacket>>,
+    base_slots: Option<Arc<Semaphore>>,
+    network_slots: Option<Arc<Semaphore>>,
+    max_queue_delay_us: Option<Arc<AtomicU32>>,
+    queue_expiry_enabled: Arc<AtomicBool>,
+}
+
+/// A borrowed ordinary-queue slot reserved for one striped envelope.
+pub(crate) struct PacketPermit<'a> {
+    permit: tokio::sync::mpsc::Permit<'a, QueuedPacket>,
+    slot: Option<OwnedSemaphorePermit>,
+}
+
+impl PacketPermit<'_> {
+    pub(crate) fn send(self, packet: ZCPacket) {
+        let enqueued_at = (self.slot.is_some() && can_expire(&packet)).then(queue_now);
+        self.permit.send(QueuedPacket {
+            packet,
+            _slot: self.slot,
+            enqueued_at,
+        });
+    }
+}
+
+/// An owned ordinary-queue slot reserved for one striped envelope after
+/// waiting for queue capacity or a shared network slot.
+pub(crate) struct ReservedPacketPermit {
+    permit: tokio::sync::mpsc::OwnedPermit<QueuedPacket>,
+    slot: Option<OwnedSemaphorePermit>,
+}
+
+impl ReservedPacketPermit {
+    pub(crate) fn send(self, packet: ZCPacket) {
+        let enqueued_at = (self.slot.is_some() && can_expire(&packet)).then(queue_now);
+        self.permit.send(QueuedPacket {
+            packet,
+            _slot: self.slot,
+            enqueued_at,
+        });
+    }
+}
+
+/// A bare test channel with no queue slots or heartbeat channel.
+#[cfg(test)]
+pub(crate) fn test_channel(capacity: usize) -> (MpscTunnelSender, Receiver<QueuedPacket>) {
+    let (sender, receiver) = channel(capacity);
+    (
+        MpscTunnelSender {
+            sender,
+            heartbeat: None,
+            base_slots: None,
+            network_slots: None,
+            max_queue_delay_us: None,
+            queue_expiry_enabled: Arc::new(AtomicBool::new(true)),
+        },
+        receiver,
+    )
+}
 
 impl MpscTunnelSender {
-    pub(crate) fn new(sender: Sender<ZCPacket>) -> Self {
-        Self(sender)
+    pub(crate) fn set_network_slots(&mut self, slots: Arc<Semaphore>) {
+        self.network_slots = Some(slots);
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_sender(sender: Sender<ZCPacket>) -> Self {
-        Self(sender)
+    pub(crate) fn set_max_queue_delay_us(&self, delay: u32) {
+        if !self.queue_expiry_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(max_queue_delay_us) = &self.max_queue_delay_us {
+            max_queue_delay_us.store(delay, Ordering::Relaxed);
+        }
     }
 
-    pub async fn reserve_owned(
+    /// Custom parallel pools already schedule around per-member capacity and
+    /// wait for a slot instead of dropping under burst. Disable upstream's
+    /// latency-based expiry for those pooled connections; ordinary and
+    /// official connections keep the default expiry behavior.
+    pub(crate) fn disable_queue_expiry(&self) {
+        self.queue_expiry_enabled.store(false, Ordering::Relaxed);
+        if let Some(max_queue_delay_us) = &self.max_queue_delay_us {
+            max_queue_delay_us.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn prepare(
         &self,
-    ) -> Result<tokio::sync::mpsc::OwnedPermit<ZCPacket>, TunnelError> {
-        self.0
+        packet: ZCPacket,
+    ) -> Result<(&Sender<QueuedPacket>, QueuedPacket), TunnelError> {
+        if let Some(heartbeat) = &self.heartbeat
+            && is_heartbeat(&packet)
+        {
+            return Ok((
+                heartbeat,
+                QueuedPacket {
+                    packet,
+                    _slot: None,
+                    enqueued_at: None,
+                },
+            ));
+        }
+        if self.sender.is_closed() {
+            return Err(TunnelError::Shutdown);
+        }
+        let slot = if let Some(base_slots) = &self.base_slots {
+            Some(
+                base_slots
+                    .clone()
+                    .try_acquire_owned()
+                    .ok()
+                    .or_else(|| {
+                        self.network_slots
+                            .as_ref()?
+                            .clone()
+                            .try_acquire_owned()
+                            .ok()
+                    })
+                    .ok_or(TunnelError::BufferFull)?,
+            )
+        } else {
+            None
+        };
+        let enqueued_at = (slot.is_some() && can_expire(&packet)).then(queue_now);
+        Ok((
+            &self.sender,
+            QueuedPacket {
+                packet,
+                _slot: slot,
+                enqueued_at,
+            },
+        ))
+    }
+
+    /// Reserve a queue slot for one striped envelope. Uses the same base and
+    /// shared network slot accounting as ordinary packets, so parallel pools
+    /// cannot multiply the network budget.
+    pub(crate) fn try_reserve_packet(&self) -> Option<PacketPermit<'_>> {
+        if self.sender.is_closed() {
+            return None;
+        }
+        let Ok(slot) = self.try_acquire_slot() else {
+            return None;
+        };
+        let permit = self.sender.try_reserve().ok()?;
+        Some(PacketPermit { permit, slot })
+    }
+
+    pub(crate) async fn reserve_packet_owned(&self) -> Result<ReservedPacketPermit, TunnelError> {
+        let slot = self.acquire_slot().await?;
+        let permit = self
+            .sender
             .clone()
             .reserve_owned()
             .await
-            .map_err(|_| TunnelError::Shutdown)
+            .map_err(|_| TunnelError::Shutdown)?;
+        Ok(ReservedPacketPermit { permit, slot })
     }
-    /// Keep ownership on congestion so a striped packet can try another path.
-    pub fn try_send_owned(&self, item: ZCPacket) -> Result<(), TrySendError<ZCPacket>> {
-        self.0.try_send(item)
+
+    fn try_acquire_slot(&self) -> Result<Option<OwnedSemaphorePermit>, ()> {
+        let Some(base) = &self.base_slots else {
+            return Ok(None);
+        };
+        if let Ok(permit) = base.clone().try_acquire_owned() {
+            return Ok(Some(permit));
+        }
+        if let Some(network) = &self.network_slots
+            && let Ok(permit) = network.clone().try_acquire_owned()
+        {
+            return Ok(Some(permit));
+        }
+        Err(())
     }
-    pub fn try_reserve(&self) -> Option<tokio::sync::mpsc::Permit<'_, ZCPacket>> {
-        self.0.try_reserve().ok()
+
+    async fn acquire_slot(&self) -> Result<Option<OwnedSemaphorePermit>, TunnelError> {
+        let Some(base) = self.base_slots.clone() else {
+            return Ok(None);
+        };
+        if let Ok(permit) = base.clone().try_acquire_owned() {
+            return Ok(Some(permit));
+        }
+        let Some(network) = self.network_slots.clone() else {
+            return base
+                .acquire_owned()
+                .await
+                .map(Some)
+                .map_err(|_| TunnelError::Shutdown);
+        };
+        if let Ok(permit) = network.clone().try_acquire_owned() {
+            return Ok(Some(permit));
+        }
+        loop {
+            tokio::select! {
+                permit = base.clone().acquire_owned() => {
+                    if let Ok(permit) = permit { return Ok(Some(permit)); }
+                    return Err(TunnelError::Shutdown);
+                }
+                permit = network.clone().acquire_owned() => {
+                    if let Ok(permit) = permit { return Ok(Some(permit)); }
+                    return Err(TunnelError::Shutdown);
+                }
+            }
+        }
     }
-    /// Free send slots right now, for diagnostics.
+
+    /// Free ordinary slots right now, for diagnostics.
     pub fn free_capacity(&self) -> usize {
-        self.0.capacity()
+        self.sender.capacity()
     }
+
+    /// Legacy ownership-preserving helper. No slot or expiry metadata is
+    /// applied; striped sends use the reserve API above.
+    pub fn try_send_owned(&self, item: ZCPacket) -> Result<(), TrySendError<ZCPacket>> {
+        let queued = QueuedPacket {
+            packet: item,
+            _slot: None,
+            enqueued_at: None,
+        };
+        self.sender.try_send(queued).map_err(|error| match error {
+            TrySendError::Full(queued) => TrySendError::Full(queued.packet),
+            TrySendError::Closed(queued) => TrySendError::Closed(queued.packet),
+        })
+    }
+
     pub async fn send(&self, item: ZCPacket) -> Result<(), TunnelError> {
-        match self.0.try_send(item) {
+        let (sender, item) = self.prepare(item)?;
+        match sender.try_send(item) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(item)) => {
-                self.0.send(item).await.map_err(|_| TunnelError::Shutdown)
+                sender.send(item).await.map_err(|_| TunnelError::Shutdown)
             }
             Err(TrySendError::Closed(_)) => Err(TunnelError::Shutdown),
         }
     }
 
     pub fn try_send(&self, item: ZCPacket) -> Result<(), TunnelError> {
-        self.0.try_send(item).map_err(|e| match e {
+        let (sender, item) = self.prepare(item)?;
+        sender.try_send(item).map_err(|e| match e {
             TrySendError::Full(_) => TunnelError::BufferFull,
             TrySendError::Closed(_) => TunnelError::Shutdown,
         })
     }
+
+    pub(crate) fn should_yield_after_send(&self) -> bool {
+        self.sender.max_capacity() - self.sender.capacity() == ORDINARY_QUEUE_CAPACITY
+    }
+}
+
+/// Only connection writers expand batches. Internal RPC rings keep one entry
+/// per RPC. Ordinary fragments stay FIFO, including pre-encrypted relay traffic.
+pub(crate) struct MpscTunnelReceiver {
+    receiver: Receiver<QueuedPacket>,
+    heartbeat: Option<Receiver<QueuedPacket>>,
+    max_queue_delay_us: Option<Arc<AtomicU32>>,
+    pending: std::vec::IntoIter<ZCPacket>,
+}
+
+impl MpscTunnelReceiver {
+    pub(crate) fn channel(connection: bool) -> (MpscTunnelSender, Self) {
+        let (sender, receiver) = channel(if connection {
+            ORDINARY_QUEUE_CAPACITY + NETWORK_QUEUE_SLOTS
+        } else {
+            ORDINARY_QUEUE_CAPACITY
+        });
+        let (heartbeat_tx, heartbeat_rx) = if connection {
+            let (tx, rx) = channel(8);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let max_queue_delay_us = connection.then(|| Arc::new(AtomicU32::new(0)));
+        (
+            MpscTunnelSender {
+                sender,
+                heartbeat: heartbeat_tx,
+                base_slots: connection.then(|| Arc::new(Semaphore::new(ORDINARY_QUEUE_CAPACITY))),
+                network_slots: None,
+                max_queue_delay_us: max_queue_delay_us.clone(),
+                queue_expiry_enabled: Arc::new(AtomicBool::new(true)),
+            },
+            Self {
+                receiver,
+                heartbeat: heartbeat_rx,
+                max_queue_delay_us,
+                pending: Vec::new().into_iter(),
+            },
+        )
+    }
+
+    fn dequeue(&mut self, queued: QueuedPacket) -> Option<ZCPacket> {
+        if let Some(enqueued_at) = queued.enqueued_at
+            && let Some(max_queue_delay_us) = &self.max_queue_delay_us
+        {
+            let limit_us = max_queue_delay_us.load(Ordering::Relaxed);
+            let age = queue_now().saturating_duration_since(enqueued_at);
+            if limit_us != 0 && age > Duration::from_micros(limit_us.into()) {
+                tracing::trace!(?age, limit_us, "dropping expired peer send packet");
+                return None;
+            }
+        }
+
+        let QueuedPacket { mut packet, .. } = queued;
+        if self.heartbeat.is_some() {
+            self.pending = packet.take_batch();
+        }
+        Some(packet)
+    }
+
+    fn try_recv(&mut self) -> Option<ZCPacket> {
+        loop {
+            if let Some(heartbeat) = &mut self.heartbeat
+                && let Ok(packet) = heartbeat.try_recv()
+            {
+                return Some(packet.packet);
+            }
+            if let Some(packet) = self.pending.next() {
+                if self.pending.as_slice().is_empty() {
+                    self.pending = Vec::new().into_iter();
+                }
+                return Some(packet);
+            }
+            let queued = self.receiver.try_recv().ok()?;
+            if let Some(packet) = self.dequeue(queued) {
+                return Some(packet);
+            }
+        }
+    }
+
+    pub(crate) async fn recv(&mut self) -> Option<ZCPacket> {
+        loop {
+            if let Some(packet) = self.try_recv() {
+                return Some(packet);
+            }
+            let queued = if let Some(heartbeat) = &mut self.heartbeat {
+                tokio::select! {
+                    biased;
+                    packet = heartbeat.recv() => packet,
+                    packet = self.receiver.recv() => packet,
+                }
+            } else {
+                self.receiver.recv().await
+            }?;
+            if let Some(packet) = self.dequeue(queued) {
+                return Some(packet);
+            }
+        }
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.receiver.close();
+        if let Some(heartbeat) = &mut self.heartbeat {
+            heartbeat.close();
+        }
+    }
 }
 
 pub struct MpscTunnel<T> {
-    tx: Option<Sender<ZCPacket>>,
+    tx: Option<MpscTunnelSender>,
     tunnel: T,
     stream: Option<Pin<Box<dyn ZCPacketStream>>>,
     task: JoinHandle<()>,
@@ -73,7 +441,22 @@ pub struct MpscTunnel<T> {
 
 impl<T: Tunnel> MpscTunnel<T> {
     pub fn new(tunnel: T, send_timeout: Option<Duration>) -> Self {
-        let (tx, mut rx) = channel(32);
+        Self::new_inner(tunnel, send_timeout, MpscTunnelReceiver::channel(false))
+    }
+
+    pub(crate) fn new_peer_conn(tunnel: T, send_timeout: Duration) -> Self {
+        Self::new_inner(
+            tunnel,
+            Some(send_timeout),
+            MpscTunnelReceiver::channel(true),
+        )
+    }
+
+    fn new_inner(
+        tunnel: T,
+        send_timeout: Option<Duration>,
+        (tx, mut rx): (MpscTunnelSender, MpscTunnelReceiver),
+    ) -> Self {
         let (stream, mut sink) = tunnel.split();
 
         let task = tokio::spawn(async move {
@@ -84,6 +467,7 @@ impl<T: Tunnel> MpscTunnel<T> {
                 }
             }
             rx.close();
+            drop(rx);
             let close_ret = timeout(Duration::from_secs(5), sink.close()).await;
             tracing::warn!(?close_ret, "mpsc close sink");
         });
@@ -97,7 +481,7 @@ impl<T: Tunnel> MpscTunnel<T> {
     }
 
     async fn forward_one_round(
-        rx: &mut Receiver<ZCPacket>,
+        rx: &mut MpscTunnelReceiver,
         sink: &mut Pin<Box<dyn ZCPacketSink>>,
         send_timeout_ms: Option<Duration>,
     ) -> Result<(), TunnelError> {
@@ -110,21 +494,43 @@ impl<T: Tunnel> MpscTunnel<T> {
     }
 
     async fn forward_one_round_no_timeout(
-        rx: &mut Receiver<ZCPacket>,
+        rx: &mut MpscTunnelReceiver,
         sink: &mut Pin<Box<dyn ZCPacketSink>>,
         initial_item: ZCPacket,
     ) -> Result<(), TunnelError> {
-        match sink.feed(initial_item).await {
-            Ok(()) | Err(TunnelError::BufferFull) => {}
-            Err(error) => return Err(error),
+        let connection = rx.heartbeat.is_some();
+        let heartbeat = connection && is_heartbeat(&initial_item);
+        // Custom transports may report BufferFull from an underlying bounded
+        // sink when its queue is momentarily full. Do not tear the writer (and
+        // the whole peer connection) down for that; the packet is dropped and
+        // the loop keeps draining until a flush can make progress. Upstream's
+        // heartbeat priority is kept: a heartbeat flushes immediately.
+        if let Err(error) = sink.feed(initial_item).await {
+            tracing::error!(?error, "feed error");
+            if !matches!(error, TunnelError::BufferFull) {
+                return Err(error);
+            }
+        }
+        if heartbeat {
+            return sink.flush().await;
         }
 
-        while let Ok(item) = rx.try_recv() {
+        // Bound each flush/timeout round; a large RPC must not own one
+        // seven-second send future. Check for Ping/Pong between every fragment.
+        let limit = if connection { 8 } else { usize::MAX };
+        for _ in 1..limit {
+            let Some(item) = rx.try_recv() else {
+                break;
+            };
+            let heartbeat = connection && is_heartbeat(&item);
             if let Err(e) = sink.feed(item).await {
                 tracing::error!(?e, "feed error");
                 if !matches!(e, TunnelError::BufferFull) {
                     return Err(e);
                 }
+            }
+            if heartbeat {
+                break;
             }
         }
 
@@ -132,7 +538,7 @@ impl<T: Tunnel> MpscTunnel<T> {
     }
 
     async fn forward_one_round_with_timeout(
-        rx: &mut Receiver<ZCPacket>,
+        rx: &mut MpscTunnelReceiver,
         sink: &mut Pin<Box<dyn ZCPacketSink>>,
         initial_item: ZCPacket,
         timeout_ms: Duration,
@@ -159,7 +565,7 @@ impl<T: Tunnel> MpscTunnel<T> {
     }
 
     pub fn get_sink(&self) -> MpscTunnelSender {
-        MpscTunnelSender(self.tx.as_ref().unwrap().clone())
+        self.tx.as_ref().unwrap().clone()
     }
 
     pub fn close(&mut self) {
@@ -185,8 +591,7 @@ mod tests {
 
     #[test]
     fn try_send_owned_returns_full_packet_for_another_channel() {
-        let (full_tx, _full_rx) = channel(1);
-        let full_sender = MpscTunnelSender(full_tx);
+        let (full_sender, mut full_rx) = test_channel(1);
         full_sender
             .try_send_owned(ZCPacket::new_with_payload(b"occupy"))
             .unwrap();
@@ -197,17 +602,17 @@ mod tests {
             Ok(()) => panic!("full channel unexpectedly accepted packet"),
         };
         assert_eq!(returned.payload(), b"retry");
+        assert_eq!(full_rx.try_recv().unwrap().packet.payload(), b"occupy");
 
-        let (retry_tx, mut retry_rx) = channel(1);
-        MpscTunnelSender(retry_tx).try_send_owned(returned).unwrap();
-        assert_eq!(retry_rx.try_recv().unwrap().payload(), b"retry");
+        let (retry_sender, mut retry_rx) = test_channel(1);
+        retry_sender.try_send_owned(returned).unwrap();
+        assert_eq!(retry_rx.try_recv().unwrap().packet.payload(), b"retry");
     }
 
     #[test]
     fn try_send_owned_returns_packet_when_channel_is_closed() {
-        let (tx, rx) = channel(1);
+        let (sender, rx) = test_channel(1);
         drop(rx);
-        let sender = MpscTunnelSender(tx);
 
         let returned = match sender.try_send_owned(ZCPacket::new_with_payload(b"closed")) {
             Err(TrySendError::Closed(packet)) => packet,
@@ -225,24 +630,23 @@ mod tests {
                         Output = (
                             usize,
                             Result<
-                                tokio::sync::mpsc::OwnedPermit<ZCPacket>,
+                                tokio::sync::mpsc::OwnedPermit<QueuedPacket>,
                                 tokio::sync::mpsc::error::SendError<()>,
                             >,
                         ),
                     > + Send,
             >,
         >;
+        let queued = |payload: &[u8]| QueuedPacket {
+            packet: ZCPacket::new_with_payload(payload),
+            _slot: None,
+            enqueued_at: None,
+        };
 
-        let (first_tx, mut first_rx) = channel(1);
-        let (second_tx, second_rx) = channel(1);
-        first_tx
-            .send(ZCPacket::new_with_payload(b"first-original"))
-            .await
-            .unwrap();
-        second_tx
-            .send(ZCPacket::new_with_payload(b"second-original"))
-            .await
-            .unwrap();
+        let (first_tx, mut first_rx) = channel::<QueuedPacket>(1);
+        let (second_tx, second_rx) = channel::<QueuedPacket>(1);
+        first_tx.send(queued(b"first-original")).await.unwrap();
+        second_tx.send(queued(b"second-original")).await.unwrap();
 
         let release_second = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -269,17 +673,30 @@ mod tests {
         assert_eq!(winner, 1);
 
         let (released_packet, mut second_rx) = release_second.await.unwrap();
-        assert_eq!(released_packet.payload(), b"second-original");
-        permit.send(ZCPacket::new_with_payload(b"second-retry"));
+        assert_eq!(released_packet.packet.payload(), b"second-original");
+        permit.send(queued(b"second-retry"));
 
-        assert_eq!(first_rx.try_recv().unwrap().payload(), b"first-original");
-        assert_eq!(second_rx.try_recv().unwrap().payload(), b"second-retry");
+        assert_eq!(
+            first_rx.try_recv().unwrap().packet.payload(),
+            b"first-original"
+        );
+        assert_eq!(
+            second_rx.try_recv().unwrap().packet.payload(),
+            b"second-retry"
+        );
     }
 
     #[tokio::test]
     async fn sender_falls_back_to_waiting_when_channel_is_full() {
         let (tx, mut rx) = channel(1);
-        let sender = MpscTunnelSender(tx);
+        let sender = MpscTunnelSender {
+            sender: tx,
+            heartbeat: None,
+            base_slots: None,
+            network_slots: None,
+            max_queue_delay_us: None,
+            queue_expiry_enabled: Arc::new(AtomicBool::new(true)),
+        };
         sender
             .send(ZCPacket::new_with_payload(b"first"))
             .await
@@ -293,11 +710,277 @@ mod tests {
                 .is_err()
         );
 
-        assert_eq!(rx.recv().await.unwrap().payload(), b"first");
+        assert_eq!(rx.recv().await.unwrap().packet.payload(), b"first");
         tokio::time::timeout(Duration::from_secs(1), &mut blocked_send)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(rx.recv().await.unwrap().payload(), b"second");
+        assert_eq!(rx.recv().await.unwrap().packet.payload(), b"second");
+    }
+    fn rpc_fragment(payload: &[u8]) -> ZCPacket {
+        let mut packet = ZCPacket::new_with_payload(payload);
+        packet.fill_peer_manager_hdr(1, 2, PacketType::RpcReq as u8);
+        packet
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_data_releases_shared_slots_and_preserves_control_and_fifo() {
+        let network_slots = Arc::new(Semaphore::new(1));
+        let (mut sender, mut receiver) = MpscTunnelReceiver::channel(true);
+        sender.set_network_slots(network_slots.clone());
+        let make_packet = |kind: PacketType, payload: &[u8]| {
+            let mut packet = ZCPacket::new_with_payload(payload);
+            packet.fill_peer_manager_hdr(1, 2, kind as u8);
+            packet
+        };
+        sender
+            .try_send(make_packet(PacketType::Data, b"no RTT sample"))
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(receiver.recv().await.unwrap().payload(), b"no RTT sample");
+
+        sender.set_max_queue_delay_us(50_000);
+        sender
+            .try_send(ZCPacket::batch(vec![
+                rpc_fragment(b"rpc"),
+                rpc_fragment(b"tail"),
+            ]))
+            .unwrap();
+        for _ in 1..ORDINARY_QUEUE_CAPACITY {
+            sender
+                .try_send(make_packet(PacketType::Data, b"expired"))
+                .unwrap();
+        }
+        sender
+            .try_send(ZCPacket::batch(vec![
+                make_packet(PacketType::Data, b"expired batch head"),
+                make_packet(PacketType::Data, b"expired batch tail"),
+            ]))
+            .unwrap();
+        assert_eq!(network_slots.available_permits(), 0);
+        sender
+            .try_send(make_packet(PacketType::Ping, b"ping"))
+            .unwrap();
+        tokio::time::advance(Duration::from_millis(51)).await;
+        assert_eq!(receiver.recv().await.unwrap().payload(), b"ping");
+        assert_eq!(receiver.recv().await.unwrap().payload(), b"rpc");
+        assert_eq!(receiver.recv().await.unwrap().payload(), b"tail");
+
+        sender
+            .try_send(make_packet(PacketType::Data, b"fresh"))
+            .unwrap();
+        assert_eq!(receiver.recv().await.unwrap().payload(), b"fresh");
+        assert_eq!(network_slots.available_permits(), 1);
+        assert!(receiver.try_recv().is_none());
+    }
+
+    #[test]
+    fn connections_compete_for_shared_slots_and_keep_their_base() {
+        let network_slots = Arc::new(Semaphore::new(1));
+        let (mut first, first_rx) = MpscTunnelReceiver::channel(true);
+        let (mut second, second_rx) = MpscTunnelReceiver::channel(true);
+        for sender in [&mut first, &mut second] {
+            sender.set_network_slots(network_slots.clone());
+            for _ in 0..ORDINARY_QUEUE_CAPACITY {
+                sender.try_send(rpc_fragment(b"base")).unwrap();
+            }
+        }
+        assert_eq!(network_slots.available_permits(), 1);
+
+        let barrier = std::sync::Barrier::new(2);
+        let send = |sender: &MpscTunnelSender| {
+            barrier.wait();
+            sender.try_send(rpc_fragment(b"borrow"))
+        };
+        let (first_result, second_result) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| send(&first));
+            let second = send(&second);
+            (first.join().unwrap(), second)
+        });
+        let (winner_rx, loser, loser_rx) = match (first_result, second_result) {
+            (Ok(()), Err(TunnelError::BufferFull)) => (first_rx, second, second_rx),
+            (Err(TunnelError::BufferFull), Ok(())) => (second_rx, first, first_rx),
+            results => panic!("expected exactly one borrower, got {results:?}"),
+        };
+        assert_eq!(network_slots.available_permits(), 0);
+
+        let (mut newcomer, _newcomer_rx) = MpscTunnelReceiver::channel(true);
+        newcomer.set_network_slots(network_slots.clone());
+        let (mut other, _other_rx) = MpscTunnelReceiver::channel(true);
+        other.set_network_slots(Arc::new(Semaphore::new(1)));
+        for _ in 0..ORDINARY_QUEUE_CAPACITY {
+            newcomer.try_send(rpc_fragment(b"base")).unwrap();
+            other.try_send(rpc_fragment(b"base")).unwrap();
+        }
+        assert!(matches!(
+            newcomer.try_send(rpc_fragment(b"borrow")),
+            Err(TunnelError::BufferFull)
+        ));
+        other.try_send(rpc_fragment(b"borrow")).unwrap();
+
+        drop(winner_rx);
+        let (channel, queued) = loser.prepare(rpc_fragment(b"borrow")).unwrap();
+        assert_eq!(network_slots.available_permits(), 0);
+        drop(loser_rx);
+        assert!(matches!(
+            channel.try_send(queued),
+            Err(TrySendError::Closed(_))
+        ));
+        assert_eq!(network_slots.available_permits(), 1);
+        newcomer.try_send(rpc_fragment(b"borrow")).unwrap();
+    }
+
+    #[test]
+    fn borrowed_rpc_batch_uses_one_slot_and_expands_in_fifo_order() {
+        let network_slots = Arc::new(Semaphore::new(1));
+        let (mut sender, mut receiver) = MpscTunnelReceiver::channel(true);
+        sender.set_network_slots(network_slots.clone());
+        for _ in 0..ORDINARY_QUEUE_CAPACITY {
+            sender.try_send(rpc_fragment(b"base")).unwrap();
+        }
+
+        let batch = ZCPacket::batch(vec![rpc_fragment(b"first"), rpc_fragment(b"last")]);
+        sender.try_send(batch).unwrap();
+        assert_eq!(network_slots.available_permits(), 0);
+        assert!(matches!(
+            sender.try_send(rpc_fragment(b"full")),
+            Err(TunnelError::BufferFull)
+        ));
+
+        for _ in 0..ORDINARY_QUEUE_CAPACITY {
+            assert_eq!(receiver.try_recv().unwrap().payload(), b"base");
+        }
+        assert_eq!(network_slots.available_permits(), 0);
+        assert_eq!(receiver.try_recv().unwrap().payload(), b"first");
+        assert_eq!(network_slots.available_permits(), 1);
+        sender.try_send(rpc_fragment(b"next")).unwrap();
+        let mut pong = rpc_fragment(b"pong");
+        pong.fill_peer_manager_hdr(1, 2, PacketType::Pong as u8);
+        sender.try_send(pong).unwrap();
+        assert_eq!(receiver.try_recv().unwrap().payload(), b"pong");
+        assert_eq!(receiver.try_recv().unwrap().payload(), b"last");
+        assert_eq!(receiver.try_recv().unwrap().payload(), b"next");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rpc_batch_leaves_room_for_heartbeats_on_slow_connection() {
+        use crate::tunnel::ring::{RingTunnel, create_ring_socket_pair};
+        use futures::StreamExt;
+
+        let (local, remote) = create_ring_socket_pair(1);
+        let mut tunnel =
+            MpscTunnel::new_peer_conn(RingTunnel::new(local, None), Duration::from_secs(7));
+        let sender = tunnel.get_sink();
+        let (mut received, _) = RingTunnel::new(remote, None).split();
+        let packets = (0u32..207)
+            .map(|index| {
+                let mut packet = ZCPacket::new_with_payload(&index.to_le_bytes());
+                packet.fill_peer_manager_hdr(1, 2, PacketType::RpcReq as u8);
+                packet
+            })
+            .collect();
+        sender.send(ZCPacket::batch(packets)).await.unwrap();
+        // Ring sockets reserve at least eight transport slots. Let the
+        // writer fill those slots and wait on the next fragment.
+        tokio::task::yield_now().await;
+        for kind in [PacketType::Ping, PacketType::Pong] {
+            let mut packet = ZCPacket::new_with_payload(b"heartbeat");
+            packet.fill_peer_manager_hdr(1, 2, kind as u8);
+            sender.send(packet).await.unwrap();
+        }
+        let mut indexes = Vec::new();
+        let mut heartbeats = Vec::new();
+        for _ in 0..209 {
+            let packet = received.next().await.unwrap().unwrap();
+            assert_eq!(packet.batch_len(), 1);
+            let kind = packet.peer_manager_header().unwrap().packet_type;
+            if kind == PacketType::RpcReq as u8 {
+                indexes.push(u32::from_le_bytes(packet.payload().try_into().unwrap()));
+            } else {
+                heartbeats.push((kind, indexes.len()));
+            }
+            // About 2.93 KB/s for a normal RPC fragment. The complete batch
+            // takes much longer than seven seconds, but each flush progresses.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        assert_eq!(indexes, (0..207).collect::<Vec<_>>());
+        assert_eq!(heartbeats.len(), 2);
+        assert_eq!(heartbeats[0].0, PacketType::Ping as u8);
+        assert_eq!(heartbeats[1].0, PacketType::Pong as u8);
+        // Eight packets may already be buffered, and one feed may already
+        // be waiting when the heartbeats arrive. Neither can be preempted.
+        assert!(heartbeats.iter().all(|(_, before)| *before <= 9));
+        tunnel.close();
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            sender.send(rpc_fragment(b"closed")).await,
+            Err(TunnelError::Shutdown)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_writer_closes_both_queues_and_releases_pending_batch() {
+        use crate::tunnel::ring::{RingTunnel, create_ring_socket_pair};
+
+        let (local, _remote) = create_ring_socket_pair(1);
+        let tunnel =
+            MpscTunnel::new_peer_conn(RingTunnel::new(local, None), Duration::from_secs(7));
+        let sender = tunnel.get_sink();
+        sender
+            .send(ZCPacket::batch(
+                (0..207).map(|_| rpc_fragment(b"fragment")).collect(),
+            ))
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(8)).await;
+        tokio::task::yield_now().await;
+        let mut ping = ZCPacket::new_with_payload(b"ping");
+        ping.fill_peer_manager_hdr(1, 2, PacketType::Ping as u8);
+        assert!(matches!(sender.try_send(ping), Err(TunnelError::Shutdown)));
+        assert!(matches!(
+            sender.try_send(rpc_fragment(b"data")),
+            Err(TunnelError::Shutdown)
+        ));
+        drop(tunnel);
+    }
+
+    #[tokio::test]
+    async fn ordinary_batches_remain_fifo_and_control_capacity_is_independent() {
+        let (sender, mut receiver) = MpscTunnelReceiver::channel(true);
+        for batch in 0u32..32 {
+            sender
+                .try_send(ZCPacket::batch(
+                    (0u32..207)
+                        .map(|piece| {
+                            rpc_fragment(&[batch.to_le_bytes(), piece.to_le_bytes()].concat())
+                        })
+                        .collect(),
+                ))
+                .unwrap();
+        }
+        assert!(matches!(
+            sender.try_send(rpc_fragment(b"full")),
+            Err(TunnelError::BufferFull)
+        ));
+        let mut pong = ZCPacket::new_with_payload(b"pong");
+        pong.fill_peer_manager_hdr(1, 2, PacketType::Pong as u8);
+        sender.try_send(pong.clone()).unwrap();
+        assert_eq!(receiver.recv().await.unwrap().payload(), b"pong");
+        for batch in 0u32..32 {
+            for piece in 0u32..207 {
+                assert_eq!(
+                    receiver.recv().await.unwrap().payload(),
+                    &[batch.to_le_bytes(), piece.to_le_bytes()].concat()
+                );
+            }
+        }
+        for _ in 0..8 {
+            sender.try_send(pong.clone()).unwrap();
+        }
+        assert!(matches!(
+            sender.try_send(pong),
+            Err(TunnelError::BufferFull)
+        ));
     }
 }

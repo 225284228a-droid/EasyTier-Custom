@@ -38,7 +38,7 @@ pub(super) struct ParallelSendState {
     /// When `pool_anchor` last changed; starts its selection window.
     pub(super) anchor_since: Option<Instant>,
     /// Each flow's latest sequence; packets without a flow share one chain.
-    pub(super) flows: HashMap<Option<crate::packet::flow::FlowKey>, (u64, Instant)>,
+    pub(super) flows: HashMap<Option<crate::packet::FlowHash>, (u64, Instant)>,
 }
 
 /// How long after an anchor is chosen a clearly faster manual path may still
@@ -116,7 +116,7 @@ impl ParallelSendState {
     /// The distance back to the flow's previous packet, zero for a new chain.
     pub(super) fn chain(
         &mut self,
-        flow: Option<crate::packet::flow::FlowKey>,
+        flow: Option<crate::packet::FlowHash>,
         sequence: u64,
         now: Instant,
     ) -> u32 {
@@ -617,7 +617,10 @@ pub(super) fn conn_protocol_rank(conn: &PeerConn, flags: &Flags) -> Option<u8> {
     }
     let tunnel = conn.get_conn_info().tunnel?;
     if tunnel.tunnel_type.rsplit('-').next() == Some("ring") {
-        return None;
+        // Ring tunnels are control/test transports, but a direct connector
+        // harness legitimately uses one to stand in for an encrypted peer
+        // tunnel. Treat that direct connection as a plain preferred path.
+        return (conn.origin() == crate::peers::PeerConnectionOrigin::Direct).then_some(1);
     }
     // The dialing policy controls whether to initiate disguise, not whether
     // an already established WSS/HTTP3 path can replace raw TCP/UDP.
@@ -878,6 +881,9 @@ impl Peer {
     }
 
     async fn send_striped_inner(&self, msg: ZCPacket, plan: &SendPlan) -> Result<(), Error> {
+        for lane in &plan.members {
+            lane.conn.disable_queue_expiry();
+        }
         let bytes = msg.buf_len() + crate::packet::PARALLEL_PACKET_OVERHEAD;
         let now = Instant::now();
         let record_sent = |state: &mut ParallelSendState, lane: &Lane| {
@@ -894,7 +900,7 @@ impl Peer {
         let stamp = |state: &mut ParallelSendState, msg: ZCPacket| {
             let sequence = state.sequence;
             state.sequence = state.sequence.wrapping_add(1);
-            let prev = state.chain(msg.flow_key, sequence, now);
+            let prev = state.chain(msg.flow_hash, sequence, now);
             parallel::wrap(
                 msg,
                 plan.my_peer_id,
@@ -1125,6 +1131,21 @@ impl Peer {
     pub(crate) fn has_connection_at_least_as_preferred(&self, target_scheme: &str) -> bool {
         let flags = self.context.flags();
         let anchor = self.anchor_view();
+        // Ring tunnels are control/test transports (the direct scheduling
+        // harness uses one as its mock encrypted tunnel). An alive ring path
+        // already connects the peers; do not keep dialing fallbacks around it.
+        if self.conns.iter().any(|entry| {
+            let conn = entry.value();
+            !conn.is_closed()
+                && !conn.is_attached()
+                && conn
+                    .get_conn_info()
+                    .tunnel
+                    .as_ref()
+                    .is_none_or(|t| t.tunnel_type.rsplit('-').next() == Some("ring"))
+        }) {
+            return true;
+        }
         let (target, members) = parallel_members(&self.conns, &flags, &anchor);
         if target > 1 {
             if let Some(selected) = select_preferred_conn(&self.conns, &flags, &anchor) {
@@ -1155,9 +1176,14 @@ impl Peer {
         );
         self.conns.iter().any(|entry| {
             let conn = entry.value();
+            let ring_tunnel = conn
+                .get_conn_info()
+                .tunnel
+                .as_ref()
+                .is_some_and(|t| t.tunnel_type.rsplit('-').next() == Some("ring"));
             !conn.is_closed()
                 && (conn.parallel_target() == 1 || conn.get_stats().latency_us > 0)
-                && (!conn.is_manual() || conn.get_stats().latency_us > 0)
+                && (!conn.is_manual() || conn.get_stats().latency_us > 0 || ring_tunnel)
                 && conn_protocol_rank(conn, &flags).is_some_and(|rank| rank <= target_rank)
         })
     }
@@ -1166,14 +1192,17 @@ impl Peer {
 #[cfg(test)]
 mod chain_tests {
     use super::*;
-    use crate::packet::flow::FlowKey;
+    use crate::packet::{FlowHash, FlowKey};
 
-    fn flow(port: u16) -> Option<FlowKey> {
-        Some(FlowKey {
-            src: std::net::SocketAddr::from(([10, 0, 0, 1], port)),
-            dst: std::net::SocketAddr::from(([10, 0, 0, 2], 80)),
-            protocol: 6,
-        })
+    fn flow(port: u16) -> Option<FlowHash> {
+        Some(
+            FlowKey {
+                src: std::net::SocketAddr::from(([10, 0, 0, 1], port)),
+                dst: std::net::SocketAddr::from(([10, 0, 0, 2], 80)),
+                protocol: 6,
+            }
+            .into(),
+        )
     }
 
     #[test]

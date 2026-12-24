@@ -411,9 +411,15 @@ impl ParallelPolicy {
 }
 
 pub(crate) fn stripeable(packet: &ZCPacket) -> bool {
-    packet
-        .peer_manager_header()
-        .is_some_and(|h| is_relay_data_packet_type(h.packet_type))
+    // Deferred relay encryption and RPC batching rely on the outer packet's
+    // hidden metadata (`peer_session`, batch fragments). The striped envelope
+    // only carries `tunnel_payload`, so those packets must take the normal
+    // connection path instead of being wrapped here.
+    packet.peer_session.is_none()
+        && packet.batch_len() <= 1
+        && packet
+            .peer_manager_header()
+            .is_some_and(|h| is_relay_data_packet_type(h.packet_type))
 }
 
 /// `prev` is how far back the previous packet of the same flow is, or zero
@@ -445,7 +451,7 @@ pub(crate) fn wrap(
         .unwrap()
         .set_latency_first(latency_first);
     // Local metadata: lets a multi-stream tunnel keep the flow on one stream.
-    out.flow_key = packet.flow_key;
+    out.flow_hash = packet.flow_hash;
     out
 }
 
@@ -1242,15 +1248,18 @@ mod tests {
         packet.mut_inner().extend_from_slice(&[0x5a; 28]);
         let original = packet.tunnel_payload().to_vec();
         let epoch = uuid::Uuid::new_v4();
-        packet.flow_key = Some(crate::packet::flow::FlowKey {
-            src: "10.0.0.1:1".parse().unwrap(),
-            dst: "10.0.0.2:2".parse().unwrap(),
-            protocol: 17,
-        });
-        let flow = packet.flow_key;
+        packet.flow_hash = Some(
+            crate::packet::flow::FlowKey {
+                src: "10.0.0.1:1".parse().unwrap(),
+                dst: "10.0.0.2:2".parse().unwrap(),
+                protocol: 17,
+            }
+            .into(),
+        );
+        let flow = packet.flow_hash;
         let wire = wrap(packet.clone(), 1, 2, epoch, 123, 5);
         assert_eq!(wire.tunnel_payload().len(), original.len() + OVERHEAD);
-        assert_eq!(wire.flow_key, flow);
+        assert_eq!(wire.flow_hash, flow);
         let (actual_epoch, seq, prev, inner) = unwrap(wire, 1, 2).unwrap();
         assert_eq!((actual_epoch, seq, prev), (epoch, 123, Some(118)));
         assert_eq!(inner.tunnel_payload(), original);

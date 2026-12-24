@@ -11,7 +11,7 @@ pub const HMAC_SECRET_DIGEST: bool = false;
 
 pub const WIN_SERVICE_WORK_DIR_REG_KEY: &str = "SOFTWARE\\EasyTier\\Service\\WorkDir";
 
-pub const EASYTIER_VERSION: &str = git_version::git_version!(
+const RAW_VERSION: &str = git_version::git_version!(
     args = ["--abbrev=8", "--always", "--dirty=~"],
     prefix = concat!(env!("CARGO_PKG_VERSION"), "-custom-"),
     // Custom keeps the commit hash alone; the upstream build script still
@@ -19,3 +19,24 @@ pub const EASYTIER_VERSION: &str = git_version::git_version!(
     suffix = "",
     fallback = concat!(env!("CARGO_PKG_VERSION"), "-custom")
 );
+
+pub const EASYTIER_VERSION: &str = {
+    const VERSION_BYTES: [u8; RAW_VERSION.len()] = {
+        let mut version = [0; RAW_VERSION.len()];
+        version.copy_from_slice(RAW_VERSION.as_bytes());
+
+        let date_len = env!("EASYTIER_COMMIT_DATE").len();
+        if let Some(marker_index) = version.len().checked_sub(date_len + 1)
+            && version[marker_index] == b'~'
+        {
+            let (_, suffix) = version.split_at_mut(marker_index);
+            suffix.rotate_left(1);
+        }
+
+        version
+    };
+    match str::from_utf8(&VERSION_BYTES) {
+        Ok(version) => version,
+        Err(_) => panic!("version must be valid UTF-8"),
+    }
+};

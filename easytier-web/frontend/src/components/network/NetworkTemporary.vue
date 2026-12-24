@@ -14,6 +14,8 @@ const toast = useToast();
 const { api, networkName, network, view, reload } = useMeshNetwork();
 
 const centralId = computed(() => network.value?.central?.network_id);
+const hasDerpPeer = computed(() => (view.value?.preset.peers ?? [])
+    .some(peer => peer.trim().toLowerCase().startsWith('derp://')));
 const memberDevices = computed(() => (network.value?.members ?? [])
     .filter(member => !member.credential).map(member => member.device.machine_id));
 
@@ -84,6 +86,9 @@ const add = async () => {
             <Message v-if="!view.core.secure_mode" severity="warn" :closable="false">
                 {{ t('web.mesh_network.temporary_needs_secure') }}
                 <RouterLink :to="{ name: 'meshSettings', params: { networkName } }" class="entity-link">{{ t('web.mesh_network.section_settings') }}</RouterLink>
+            </Message>
+            <Message v-else-if="hasDerpPeer" severity="warn" :closable="false">
+                {{ t('web.network_detail.add_temporary_derp_unsupported') }}
             </Message>
             <Button v-else icon="pi pi-plus" :label="t('web.mesh_network.add_temporary')" @click="openAdd" />
         </div>

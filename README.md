@@ -8,8 +8,8 @@
 This repository develops its own transport, NAT traversal, and local configuration management behavior. It retains upstream Git history, attribution, and the **GNU LGPL v3.0** [license](LICENSE). Existing third-party license notices remain applicable.
 
 - [中文介绍与完整改动说明 / Detailed modifications](docs/CUSTOM_CHANGES.md)
-- Main differences: persistent local TOML management; multiple configuration servers; WSS/HTTP3 transports and P2P policies; SNI; redundant connection cleanup; experimental TCP symmetric-NAT port prediction.
-- Upstream baseline: [`5af90471bfe654d097f7e488a2699f2850db7dd2`](https://github.com/EasyTier/EasyTier/commit/5af90471bfe654d097f7e488a2699f2850db7dd2) (2026-10-19). This is not a claim of parity with current upstream main.
+- Main differences: persistent local TOML management and the decentralized web console; multiple configuration servers; real HTTP3 and WSS disguise transports; same-protocol parallel connections with bandwidth telemetry; HTTP3 adaptive FEC; P2P disguise policy and redundant-connection cleanup; experimental TCP symmetric-NAT port prediction.
+- Upstream baseline: [`0e6585566004b6df80395eaa4b4ec07e1395033b`](https://github.com/EasyTier/EasyTier/commit/0e6585566004b6df80395eaa4b4ec07e1395033b) (2026-12-24, `v2.7.2-3-g0e658556`). This fixed point includes upstream DERP/overlay peers, encrypted-root sessions, backpressure/RPC batching, native DNS integration and Windows UDP broadcast capture; it is not a claim of parity with future upstream main.
 - [This project's issues](https://github.com/225284228a-droid/EasyTier-Custom/issues) · [This project's releases](https://github.com/225284228a-droid/EasyTier-Custom/releases)
 
 The original EasyTier introduction below is retained for reference. Its badges, download/install commands, official console, and sponsorship links refer to **upstream EasyTier**, not builds or services of this modified version. Build this repository's source to use these modifications.
@@ -160,11 +160,13 @@ Once your network is set up successfully, you can easily configure it to start a
 
 EasyTier is fundamentally decentralized, with no distinction between server and client. As long as one device can communicate with any node in the virtual network, it can join the virtual network. Here's how to set up a decentralized network:
 
+If you host nodes for yourself or your team, enable private mode (`--private-mode`) to prevent unauthorized networks from using them as relays. In a TOML config, set `private_mode = true` under `[flags]`. Before running the commands below, set the `NETWORK_SECRET` environment variable to the same strong random secret on each device.
+
 1. Start First Node (Node A):
 
 ```bash
 # Start the first node
-sudo easytier-core -i 10.144.144.1
+sudo easytier-core -i 10.144.144.1 --private-mode --network-name mynet --network-secret "${NETWORK_SECRET:?}"
 ```
 
 After startup, this node will listen on the following ports by default:
@@ -178,7 +180,7 @@ After startup, this node will listen on the following ports by default:
 
 ```bash
 # Connect to the first node using its public IP
-sudo easytier-core -i 10.144.144.2 -p udp://FIRST_NODE_PUBLIC_IP:11010
+sudo easytier-core -i 10.144.144.2 --private-mode --network-name mynet --network-secret "${NETWORK_SECRET:?}" -p udp://FIRST_NODE_PUBLIC_IP:11010
 ```
 
 3. Verify Connection:
@@ -201,7 +203,7 @@ For more nodes to join the network, they can connect to any existing node in the
 
 ```bash
 # Connect to any existing node using its public IP
-sudo easytier-core -i 10.144.144.3 -p udp://ANY_EXISTING_NODE_PUBLIC_IP:11010
+sudo easytier-core -i 10.144.144.3 --private-mode --network-name mynet --network-secret "${NETWORK_SECRET:?}" -p udp://ANY_EXISTING_NODE_PUBLIC_IP:11010
 ```
 
 ### 🔍 Advanced Features
@@ -300,11 +302,11 @@ easytier-cli vpn-portal
 
 You can run your own public shared node to help other nodes discover each other. A public shared node is just a regular EasyTier network (with same network name and secret) that other networks can connect to.
 
-To run a public shared node:
+If you intend to offer a public relay to other networks, leave private mode off (the default). Set the `NETWORK_SECRET` environment variable to your own strong random secret before starting the node.
 
 ```bash
 # No need to specify IPv4 address for public shared nodes
-sudo easytier-core --network-name mysharednode --network-secret mysharednode
+sudo easytier-core --network-name mysharednode --network-secret "${NETWORK_SECRET:?}"
 ```
 
 ## Related Projects

@@ -50,7 +50,7 @@ function fixture() {
         online_member_count: 1, member_count: 2, network_secret: 'test-secret', peer_urls: i === 0 ? [] : ['tcp://192.0.2.1:11010'],
     }));
     const members = [{ member_id: id(101), device_id: id(1), hostname: 'Amsterdam gateway', hostname_override: null, virtual_ipv4: '10.126.126.1', online: true, running: true, version: '2.4.5', error_msg: null, runtime_virtual_ipv4: '10.126.126.1' }];
-    return { machines, networks, members, memberConfig: {}, credentials: [], temporaryPeers: [], nodeRoutes: [], nodePeers: [], nodeAclStats: [], loggerConfig: { level: 'INFO' }, writes: [], requests: [], failures: new Set(), gatewayDelay: 0, gatewayEnabled: true,
+    return { machines, networks, members, memberConfig: {}, credentials: [], temporaryPeers: [], nodeRoutes: [], nodePeers: [], nodeAclStats: [], loggerConfig: { level: 'INFO' }, writes: [], requests: [], failures: new Set(), gatewayDelay: 0, gatewayEnabled: true, configServerHost: null,
         meshRecords: [], meshMembers: [], storage: {} };
 }
 
@@ -112,7 +112,8 @@ async function open(t, route = '/h', options = {}, configure = () => {}) {
         if (state.failures.has(path)) return route.fulfill({ status: 503, json: { message: 'Test unavailable' } });
         let result = {};
         if (path === '/summary') result = { device_count: state.machines.length };
-        else if (path === '/console-info') result = { username: 'test-user', config_server_protocol: 'udp', config_server_port: 22020, webhook_auth: state.externalConsole ?? false };
+        else if (path === '/console-info') result = { username: 'test-user', config_server_protocol: 'udp', config_server_port: 22020, config_server_host: state.configServerHost, webhook_auth: state.externalConsole ?? false };
+        else if (path === '/derp-map') result = ['derp://relay.example:443', 'derp://relay.example:443'];
         else if (path === '/machines') result = { machines: state.machines };
         else if (path === '/networks/gateway-info') {
             await delay(state.gatewayDelay);
@@ -120,6 +121,7 @@ async function open(t, route = '/h', options = {}, configure = () => {}) {
         } else if (path === '/networks') {
             if (method === 'POST') {
                 result = { ...payload.settings, network_id: `created-${state.networks.length}`, network_secret: payload.network_secret ?? 'new-secret', member_count: 0, online_member_count: 0 };
+                result.network_name ??= `team-${state.networks.length}`;
                 state.networks.push(result);
             } else result = { networks: state.networks };
         } else if (path === '/mesh/members') {
@@ -161,7 +163,10 @@ async function open(t, route = '/h', options = {}, configure = () => {}) {
                 .map(member => ({ device_id: member.device_id, instance_id: member.instance_id, status: member.locked ? 'locked' : 'saved' })) };
         } else if (/^\/networks\/[^/]+$/.test(path)) {
             const network = state.networks.find(n => n.network_id === path.split('/')[2]);
-            if (method === 'PATCH') Object.assign(network, payload.settings, payload.network_secret !== undefined ? { network_secret: payload.network_secret } : {});
+            if (method === 'PATCH') {
+                const network_name = payload.settings.network_name ?? network.network_name;
+                Object.assign(network, payload.settings, { network_name }, payload.network_secret !== undefined ? { network_secret: payload.network_secret } : {});
+            }
             if (method === 'DELETE') state.networks = state.networks.filter(n => n !== network);
             result = network ?? {};
         } else if (/^\/networks\/[^/]+\/members$/.test(path)) {
@@ -613,6 +618,19 @@ for (const [apiHost, hostname] of [
     });
 }
 
+for (const [configured, expected] of [
+    ['et.example.com', 'udp://et.example.com:22020'],
+    ['et.example.com:8443', 'udp://et.example.com:8443'],
+    ['udp://et.example.com', 'udp://et.example.com:22020'],
+    ['tcp://et.example.com:11010', 'tcp://et.example.com:11010'],
+]) {
+    test(`enrollment command advertises the configured config server address ${configured}`, async t => {
+        const { page } = await open(t, '/h', {}, state => { state.configServerHost = configured; });
+        await page.getByRole('button', { name: 'Device Enrollment', exact: true }).click();
+        await page.getByText(`easytier-core --config-server ${expected}/test-user`).waitFor();
+    });
+}
+
 test('device search, sort, expansion and routed drawer survive reload and history', async t => {
     const { page } = await open(t, '/h/deviceList');
     await page.locator('.device-cards .entity-card').first().waitFor();
@@ -821,6 +839,7 @@ test('network creation presets support all initial-node protocols and preserve U
         'wss://peers.example:11012/peers',
         'quic://peers.example:11012',
         'faketcp://peers.example:11013',
+        'derp://peers.example:443',
         'http://peers.example:80/peers',
         'https://peers.example:443/peers',
         'txt://peers.example',
@@ -848,6 +867,31 @@ test('network creation presets support all initial-node protocols and preserve U
     await page.getByRole('link', { name: 'Preset for new devices' }).click();
     await page.locator('#preset-peers .url-input-full').nth(peers.length - 1).waitFor();
     assert.equal(await page.locator('#preset-peers .url-input-full').count(), peers.length);
+});
+
+test('network preset appends DERP map nodes only after explicit input', async t => {
+    const { page, state } = await open(t, '/h/networks/view/team-0/preset');
+    await page.getByRole('button', { name: 'Add DERP map' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add DERP map' });
+    const source = dialog.getByRole('textbox');
+    const add = dialog.getByRole('button', { name: 'Add nodes' });
+    assert.equal(await source.inputValue(), '');
+    assert.equal(await add.isDisabled(), true);
+    assert.equal(await dialog.getByRole('button', { name: 'Copy URL' }).count(), 0);
+    await dialog.getByText(/Tailscale DERP protocol/).waitFor();
+    assert.equal(state.requests.some(request => request.path === '/derp-map'), false);
+
+    await source.fill('https://example.org/map');
+    await add.click();
+    await dialog.getByText('DERP nodes added: 1. Duplicates skipped: 1.').waitFor();
+    assert.deepEqual(state.writes.at(-1), {
+        path: '/derp-map', method: 'POST', payload: { source: 'https://example.org/map' },
+    });
+    await dialog.getByText('Close', { exact: true }).click();
+    const saved = page.waitForResponse(response => response.request().method() === 'PATCH' && response.url().endsWith('/mesh/networks/team-0/preset'));
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await saved;
+    assert.deepEqual(state.writes.at(-1).payload.peers, ['derp://relay.example:443']);
 });
 
 test('the virtual subnet moves static members and keeps their host parts', async t => {
@@ -1199,6 +1243,7 @@ test('credentials tab and temporary devices render', async t => {
         state.temporaryPeers = peers;
     });
     await page.getByRole('tab', { name: 'Credentials', exact: true }).click();
+    await page.getByRole('button', { name: 'Generate Credential', exact: true }).waitFor();
     await page.getByRole('cell', { name: /cred-1234/ }).waitFor();
     await page.getByText('Visitor laptop').waitFor();
     await page.getByText('Visitor phone').waitFor();
@@ -1244,6 +1289,44 @@ test('temporary devices can be added for good or for a custom time', async t => 
 
     await page.getByRole('tab', { name: 'Credentials', exact: true }).click();
     await page.getByRole('row').filter({ hasText: 'cred-forever' }).getByText('Permanent').waitFor();
+});
+
+for (const [secureMode, hint] of [
+    [false, 'Enable secure mode in the network settings before adding temporary nodes'],
+    [true, 'Networks with a DERP initial node do not support temporary credentials, so temporary nodes cannot be added'],
+]) {
+    test(`temporary devices stay disabled for DERP peers (secure mode ${secureMode})`, async t => {
+        const { page } = await open(t, '/h/networks/view/lab/temporary', {}, state => {
+            state.meshRecords.push({
+                network_name: 'lab',
+                core: { network_name: 'lab', network_secret: 's1', secure_mode: secureMode, disable_encryption: false, encryption_algorithm: null, display_name: null },
+                preset: { peers: ['derp://relay.example.com:443'], listeners: [], advanced: {} },
+                auto_join: false,
+            });
+        });
+        await page.getByText(hint, { exact: true }).waitFor();
+        assert.equal(await page.getByRole('button', { name: 'Add temporary devices', exact: true }).count(), 0);
+    });
+}
+
+test('DERP networks explain that credentials are unsupported', async t => {
+    const { page } = await open(t, '/h/networks/view/team-0/temporary', {}, state => {
+        state.storage['networkMembers.viewMode'] = 'table';
+        Object.assign(state.networks[0], {
+            secure_mode: true, networking_method: 'Manual',
+            peer_urls: ['derp://relay.example.com:443'],
+        });
+        state.credentials = [{
+            credential_id: 'cred-existing', credential_secret: 'test-credential-secret',
+            expiry_unix: 1893456000, reusable: true, online_peers: [],
+        }];
+    });
+    await page.getByRole('tab', { name: 'Credentials', exact: true }).click();
+    await page.getByText('Networks with a DERP initial node do not support credentials; revoke existing credentials before using DERP', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Generate Credential', exact: true }).count(), 0);
+    await page.getByRole('cell', { name: 'cred-existing', exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Show join command', exact: true }).count(), 0);
+    await page.getByRole('button', { name: 'Revoke', exact: true }).waitFor();
 });
 
 test('PublicServer credential exports use the configured public server', async t => {

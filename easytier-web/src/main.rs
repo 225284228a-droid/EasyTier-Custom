@@ -105,6 +105,13 @@ struct Cli {
 
     #[arg(
         long,
+        env = "ET_CONFIG_SERVER_HOST",
+        help = t!("cli.config_server_host").to_string(),
+    )]
+    config_server_host: Option<String>,
+
+    #[arg(
+        long,
         short='a',
         env = "ET_API_SERVER_PORT",
         default_value = "11211",
@@ -673,6 +680,7 @@ async fn main() {
         config_server_url
             .port_or_known_default()
             .expect("bound config server listener has a port"),
+        cli.config_server_host.clone(),
     )
     .await
     .unwrap()

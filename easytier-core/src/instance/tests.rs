@@ -271,7 +271,7 @@ fn acl_config_rejects_invalid_whitelist() {
     assert!(error.to_string().contains("Start port must be <= end port"));
 }
 
-mod portable_runtime {
+pub(super) mod portable_runtime {
     use std::{
         net::{IpAddr, Ipv6Addr, SocketAddr},
         sync::{
@@ -500,8 +500,79 @@ mod portable_runtime {
         CoreInstance::new(config, adapters)
     }
 
-    fn build_instance(config: CoreInstanceConfig) -> anyhow::Result<Arc<CoreInstance<TestHost>>> {
+    pub(in crate::instance) fn build_instance(
+        config: CoreInstanceConfig,
+    ) -> anyhow::Result<Arc<CoreInstance<TestHost>>> {
         build_with_engines(config, WrappedTransportEngines::default())
+    }
+
+    #[cfg(feature = "derp")]
+    pub(in crate::instance) fn derp_config() -> CoreInstanceConfig {
+        let mut config = test_config("derp-runtime");
+        let peer = &mut config.peer.snapshot;
+        peer.runtime.network_identity =
+            NetworkIdentity::new("derp-runtime".into(), "test shared 12345678".into());
+        peer.runtime.secure_mode = Some(
+            crate::config::normalize_secure_mode_config(crate::proto::common::SecureModeConfig {
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        peer.pinned_peers = vec![("derp://127.0.0.1:443".parse().unwrap(), None)];
+        if cfg!(feature = "chacha20") {
+            peer.flags.encryption_algorithm = "chacha20".into();
+        }
+        config
+    }
+
+    #[cfg(feature = "derp")]
+    #[tokio::test]
+    async fn derp_runtime_preserves_the_live_peer_on_unchanged_or_invalid_updates() {
+        let instance = build_instance(derp_config()).unwrap();
+        instance.start().await.unwrap();
+        let overlay = instance.peer_manager.list_peer_snapshots().await[0].peer_id;
+        let current = instance.runtime_config.snapshot();
+        let mut changed_secret = current.as_ref().clone();
+        Arc::make_mut(&mut changed_secret.peer)
+            .runtime
+            .network_identity
+            .network_secret = Some("another shared 12345678".into());
+        for invalid in [changed_secret] {
+            instance.update_runtime_config(invalid).await.unwrap_err();
+            assert!(Arc::ptr_eq(&current, &instance.runtime_config.snapshot()));
+            assert!(instance.peer_manager.has_directly_connected_conn(overlay));
+        }
+        instance
+            .update_runtime_config(current.as_ref().clone())
+            .await
+            .unwrap();
+        assert!(instance.peer_manager.has_directly_connected_conn(overlay));
+        instance.stop().await;
+        assert!(!instance.peer_manager.has_directly_connected_conn(overlay));
+    }
+
+    #[cfg(feature = "derp")]
+    #[tokio::test]
+    async fn derp_cannot_hot_enable_secure_mode_on_a_plain_instance() {
+        let mut config = derp_config();
+        let secure = runtime_snapshot(&config);
+        config.peer.snapshot.runtime.secure_mode = None;
+        config.peer.snapshot.pinned_peers.clear();
+        let instance = build_instance(config).unwrap();
+        instance.start().await.unwrap();
+        let error = instance.update_runtime_config(secure).await.unwrap_err();
+        assert!(error.to_string().contains("restart"));
+        assert!(
+            instance
+                .runtime_config
+                .snapshot()
+                .peer
+                .pinned_peers
+                .is_empty()
+        );
+        assert!(instance.peer_manager.list_peer_snapshots().await.is_empty());
+        instance.stop().await;
     }
 
     #[cfg(feature = "management")]
@@ -1355,6 +1426,7 @@ source = "web"
                                 .into(),
                         ),
                         socket_type: SocketType::Tcp as i32,
+                        ..Default::default()
                     }),
                 }],
                 ..Default::default()
@@ -1493,6 +1565,7 @@ virtual_ip = "10.82.0.2/24"
                                 .into(),
                         ),
                         socket_type: SocketType::Tcp as i32,
+                        ..Default::default()
                     }),
                 }],
                 connectors: vec![UrlPatch {
@@ -2017,6 +2090,14 @@ virtual_ip = "10.82.0.2/24"
         runtime_host.shutdown_started.notified().await;
         deletion.abort();
         assert!(deletion.await.unwrap_err().is_cancelled());
+        assert!(instances.mutation_lock().try_lock().is_err());
+        assert!(
+            instances
+                .retain_network_instances(&[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         let mut wait = tokio::spawn({
             let instances = instances.clone();
@@ -3089,7 +3170,7 @@ virtual_ip = "10.82.0.2/24"
             });
             let config =
                 TomlConfig::new_from_str("instance_name = \"port-forward-reload\"").unwrap();
-            config.set_port_forwards(vec![forward(19491, 19381)]);
+            config.set_port_forwards(vec![forward(19491, 19381).into()]);
             let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
             let instance = CoreInstance::from_toml(
                 config,

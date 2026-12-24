@@ -7,7 +7,7 @@ use std::{
 use atomic_shim::AtomicI64;
 use bytes::Bytes;
 use dashmap::DashMap;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use prost::Message;
 use tokio::{sync::mpsc, task::JoinSet};
 
@@ -32,11 +32,10 @@ use crate::{
     tunnel::{
         Tunnel, TunnelError, ZCPacketStream,
         mpsc::{MpscTunnel, MpscTunnelSender},
-        ring::create_ring_tunnel_pair,
     },
 };
 
-use super::{RpcTransactId, Transport};
+use super::{RpcTransactId, Transport, create_rpc_tunnel_pair};
 
 static CUR_TID: LazyLock<AtomicI64> = LazyLock::new(|| AtomicI64::new(rand::random()));
 
@@ -106,7 +105,7 @@ impl Default for Client {
 
 impl Client {
     pub fn new() -> Self {
-        let (ring_a, ring_b) = create_ring_tunnel_pair();
+        let (ring_a, ring_b) = create_rpc_tunnel_pair();
         Self {
             mpsc: Mutex::new(MpscTunnel::new(ring_a, None)),
             transport: Mutex::new(MpscTunnel::new(ring_b, None)),
@@ -159,7 +158,15 @@ impl Client {
             }
         });
 
-        let mut rx = self.mpsc.lock().unwrap().get_stream();
+        let mut rx = self
+            .mpsc
+            .lock()
+            .unwrap()
+            .get_stream()
+            .map_ok(|packet| {
+                futures::stream::iter(packet.into_batch().map(Ok::<_, crate::tunnel::TunnelError>))
+            })
+            .try_flatten();
         let inflight_requests = self.inflight_requests.clone();
         tasks.spawn(async move {
             while let Some(packet) = rx.next().await {
@@ -246,9 +253,9 @@ impl Client {
                 packets: Vec<crate::packet::ZCPacket>,
                 rx: &mut RpcPacketReceiver,
             ) -> Result<RpcPacket> {
-                for packet in packets {
-                    self.zc_packet_sender.send(packet).await?;
-                }
+                self.zc_packet_sender
+                    .send(crate::packet::ZCPacket::batch(packets))
+                    .await?;
 
                 Ok(rx.recv().await.ok_or(TunnelError::Shutdown)?)
             }

@@ -314,6 +314,7 @@ const UrlListInputStub = defineComponent({
       value: (props.modelValue ?? []).join(','),
       'data-stub': 'url-list-input',
       'data-add-label': props.addLabel,
+      'data-protos': Object.keys((props.protos ?? {}) as Record<string, number>).join(','),
       onInput: (event: Event) => emit('update:modelValue', splitList((event.target as HTMLInputElement).value)),
     })
   },
@@ -428,6 +429,7 @@ function makeConfig(): NetworkConfig {
       bind_port: 18080,
       dst_ip: '10.0.0.2',
       dst_port: 8080,
+      comment: 'Web UI',
     }],
   }
 }
@@ -712,7 +714,14 @@ describe('Config.vue network config projection', () => {
     expect(wrapper.find<HTMLSelectElement>('select#port_forward_proto').element.value).toBe('udp')
     expect(input(wrapper, 'input[placeholder="port_forwards_bind_addr"]').value).toBe('0.0.0.0')
     expect(input(wrapper, 'input[placeholder="port_forwards_dst_addr"]').value).toBe('10.0.0.2')
+    expect(input(wrapper, 'input[placeholder="port_forwards_comment"]').value).toBe('Web UI')
     expect(wrapper.findComponent(AclManagerStub).props('modelValue')).toStrictEqual(curNetwork.acl)
+
+    const initialProtos = input(wrapper, 'input[data-add-label="add_initial_node"]').dataset.protos?.split(',') ?? []
+    const listenerProtos = input(wrapper, 'input[data-add-label="add_listener_url"]').dataset.protos?.split(',') ?? []
+    expect(initialProtos).toContain('derp')
+    expect(listenerProtos).toContain('tcp')
+    expect(listenerProtos).not.toContain('derp')
   })
 
   it('flags invalid port-forward addresses inline and accepts IPv6', async () => {
@@ -772,6 +781,7 @@ describe('Config.vue network config projection', () => {
     await setInput(wrapper, 'input[data-add-label="add_mapped_listener"]', 'tcp://127.0.0.1:23000')
     await wrapper.find('select#port_forward_proto').setValue('tcp')
     await setInput(wrapper, 'input[placeholder="port_forwards_bind_addr"]', '127.0.0.1')
+    await setInput(wrapper, 'input[placeholder="port_forwards_comment"]', 'Admin UI')
     await setInput(wrapper, 'input[placeholder="port_forwards_dst_addr"]', '10.9.0.2')
 
     const portNumbers = wrapper.findAll<HTMLInputElement>('input#horizontal-buttons')
@@ -814,6 +824,7 @@ describe('Config.vue network config projection', () => {
         bind_port: 19090,
         dst_ip: '10.9.0.2',
         dst_port: 9090,
+        comment: 'Admin UI',
       }],
     })
 
@@ -842,6 +853,7 @@ describe('Config.vue network config projection', () => {
         bind_port: 19090,
         dst_ip: '10.9.0.2',
         dst_port: 9090,
+        comment: 'Admin UI',
       }],
     })
   })

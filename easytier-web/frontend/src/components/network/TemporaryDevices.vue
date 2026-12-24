@@ -29,6 +29,22 @@ const api = props.api;
 const networkId = computed(() => props.networkId);
 
 const network = ref<CentralNetworkDetail | undefined>(undefined);
+const hasDerpPeer = computed(() => {
+    const peerUrls = network.value?.networking_method === 'PublicServer'
+        ? [network.value.public_server_url ?? '']
+        : (network.value?.peer_urls ?? []);
+    return peerUrls.some((peerUrl) => peerUrl.trim().toLowerCase().startsWith('derp://'));
+});
+const temporaryMembersEnabled = computed(() => !!network.value?.secure_mode && !hasDerpPeer.value);
+const temporaryMembersHint = computed(() => {
+    if (!network.value?.secure_mode) {
+        return t('web.network_detail.add_temporary_needs_secure');
+    }
+    if (hasDerpPeer.value) {
+        return t('web.network_detail.add_temporary_derp_unsupported');
+    }
+    return t('web.network_detail.add_temporary_hint');
+});
 const members = ref<CentralNetworkMember[] | undefined>(undefined);
 const temporaryPeers = ref<TemporaryPeer[]>([]);
 const loadError = ref<string | undefined>(undefined);
@@ -354,18 +370,15 @@ const saveSettings = async () => {
     if (savingSettings.value || settingsSecretMissing.value) return;
     savingSettings.value = true;
     try {
-        // PublicServer retains its discovery mode while it has a single URL.
         // Keeping exactly the gateway URL as the only initial node preserves
         // the Gateway mode (the compiled peer list follows the gateway URL);
         // anything else compiles to Manual peers, or Standalone when empty.
-        const method = network.value?.networking_method === 'PublicServer' && initialNodes.value.length === 1 ? 'PublicServer'
-            : gatewayFollowed() ? 'Gateway'
+        const method = gatewayFollowed() ? 'Gateway'
             : initialNodes.value.length > 0 ? 'Manual' : 'Standalone';
         const settings = {
             display_name: settingsForm.value.display_name,
             network_name: (settingsForm.value.network_name ?? '').trim() || null,
             networking_method: method,
-            public_server_url: method === 'PublicServer' ? initialNodes.value[0] : null,
             peer_urls: method === 'Manual' ? initialNodes.value : [],
             virtual_cidr: normalizeVirtualSubnet(settingsForm.value.virtual_cidr) || null,
             secure_mode: settingsForm.value.secure_mode,
@@ -1116,7 +1129,10 @@ const switchTab = async (tab: string) => {
 
             <!-- credentials -->
             <TabPanel value="credentials" class="flex flex-col gap-3">
-                <div class="flex flex-wrap justify-between items-center gap-3">
+                <Message v-if="hasDerpPeer" severity="warn" :closable="false">
+                    {{ t('web.network_detail.credentials_derp_unsupported') }}
+                </Message>
+                <div v-else class="flex flex-wrap justify-between items-center gap-3">
                     <div class="text-sm muted flex-1 min-w-48">{{ t('web.network_detail.credentials_hint') }}</div>
                     <Button :label="t('web.network_detail.generate_credential')" icon="pi pi-key" size="small" class="shrink-0"
                         @click="openGenerateCredential" />
@@ -1159,7 +1175,7 @@ const switchTab = async (tab: string) => {
                     </template></Column>
                     <Column :header="t('web.console.manage')"><template #body="{ data }">
                         <div class="flex items-center gap-1">
-                            <Button :label="t('web.network_detail.credential_show_command')" text size="small" severity="secondary"
+                            <Button v-if="!hasDerpPeer" :label="t('web.network_detail.credential_show_command')" text size="small" severity="secondary"
                                 @click="showJoinCommand(data)" />
                             <Button :label="t('web.network_detail.revoke_credential')" text size="small" severity="danger"
                                 @click="revokeCredential(data)" />
@@ -1191,7 +1207,7 @@ const switchTab = async (tab: string) => {
                     <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('initial_nodes_help')"></span>
                 </div>
                 <div class="items-center flex flex-col p-fluid gap-y-2">
-                    <UrlListInput id="settings-initial-nodes" v-model="initialNodes" :protos="protos"
+                    <UrlListInput id="settings-initial-nodes" v-model="initialNodes" :protos="protos" :derp-map-api="api"
                         defaultUrl="tcp://:11010" :add-label="t('add_initial_node')"
                         :placeholder="t('initial_node_placeholder')" />
                 </div>
@@ -1219,8 +1235,8 @@ const switchTab = async (tab: string) => {
                 <Column field="easytier_version" :header="t('web.device.version')" />
             </DataTable>
             <div class="flex flex-col gap-2 mt-2">
-                <Message v-if="!network?.secure_mode" severity="warn" size="small" :closable="false">{{ t('web.network_detail.add_temporary_needs_secure') }}</Message>
-                <p v-else class="text-sm muted m-0">{{ t('web.network_detail.add_temporary_hint') }}</p>
+                <Message v-if="!temporaryMembersEnabled" severity="warn" size="small" :closable="false">{{ temporaryMembersHint }}</Message>
+                <p v-else class="text-sm muted m-0">{{ temporaryMembersHint }}</p>
                 <div class="flex items-start gap-2">
                     <label class="text-sm shrink-0 pt-1.5">{{ t('web.network_detail.credential_ttl') }}</label>
                     <CredentialTtlPicker v-model="addTtl" />
@@ -1228,7 +1244,7 @@ const switchTab = async (tab: string) => {
             </div>
             <template #footer>
                 <Button :label="t('web.common.cancel')" icon="pi pi-times" text severity="secondary" @click="addMemberVisible = false" />
-                <Button :label="t('web.common.confirm')" icon="pi pi-check" :loading="adding" :disabled="selectedDevices.length === 0 || !network?.secure_mode"
+                <Button :label="t('web.common.confirm')" icon="pi pi-check" :loading="adding" :disabled="selectedDevices.length === 0 || !temporaryMembersEnabled"
                     @click="addMembers" />
             </template>
         </Dialog>

@@ -12,6 +12,8 @@ const { t } = useI18n();
 const toast = useToast();
 const { api, networkName, view, reload } = useMeshNetwork();
 const protos = NetworkTypes.PEER_PROTOCOLS;
+// DERP is a discovery and relay endpoint, not a listener transport.
+const listenerProtos = Object.fromEntries(Object.entries(protos).filter(([proto]) => proto !== 'derp'));
 
 const presetOf = (): MeshPreset | undefined => view.value && {
     peers: [...view.value.preset.peers],
@@ -88,12 +90,12 @@ const setAutoJoin = async (enabled: boolean) => {
                     <label for="preset-peers">{{ t('initial_nodes') }}</label>
                     <span class="pi pi-question-circle text-sm" v-tooltip="t('initial_nodes_help')"></span>
                 </div>
-                <UrlListInput id="preset-peers" v-model="preset.peers" :protos="protos" default-url="tcp://:11010"
-                    :add-label="t('add_initial_node')" :placeholder="t('initial_node_placeholder')" />
+            <UrlListInput id="preset-peers" v-model="preset.peers" :protos="protos" :derp-map-api="api" default-url="tcp://:11010"
+                :add-label="t('add_initial_node')" :placeholder="t('initial_node_placeholder')" />
             </div>
             <div class="field">
                 <label for="preset-listeners">{{ t('web.mesh_network.listeners') }}</label>
-                <UrlListInput id="preset-listeners" v-model="preset.listeners" :protos="protos" default-url="tcp://0.0.0.0:11010"
+            <UrlListInput id="preset-listeners" v-model="preset.listeners" :protos="listenerProtos" default-url="tcp://0.0.0.0:11010"
                     :add-label="t('web.common.add')" placeholder="tcp://0.0.0.0:11010" />
             </div>
             <AdvancedFieldsEditor v-model="advanced" mode="preset" :disabled="saving" />

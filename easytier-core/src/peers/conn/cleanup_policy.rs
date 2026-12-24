@@ -53,6 +53,7 @@ impl CleanupOffer {
                 PeerConnectionOrigin::TcpHolePunch => "tcp-punch",
                 PeerConnectionOrigin::UdpHolePunch => "udp-punch",
                 PeerConnectionOrigin::Attached => "attached",
+                PeerConnectionOrigin::OverlayRing => "overlay-ring",
             };
             format!(
                 "{FEATURE_PREFIX}{}:{}:{}:{}:{}:{origin}:{}",
@@ -99,6 +100,7 @@ impl CleanupOffer {
                 "tcp-punch" => PeerConnectionOrigin::TcpHolePunch,
                 "udp-punch" => PeerConnectionOrigin::UdpHolePunch,
                 "attached" => PeerConnectionOrigin::Attached,
+                "overlay-ring" => PeerConnectionOrigin::OverlayRing,
                 _ => return None,
             };
             let conn_id = fields.next()?.parse::<uuid::Uuid>().ok()?;

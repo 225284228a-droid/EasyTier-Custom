@@ -3029,6 +3029,7 @@ type PeerConnNoiseMsg1Pb struct {
 	AConnId                   *common.UUID           `protobuf:"bytes,4,opt,name=a_conn_id,json=aConnId,proto3" json:"a_conn_id,omitempty"`
 	ClientEncryptionAlgorithm string                 `protobuf:"bytes,5,opt,name=client_encryption_algorithm,json=clientEncryptionAlgorithm,proto3" json:"client_encryption_algorithm,omitempty"`
 	Features                  []string               `protobuf:"bytes,6,rep,name=features,proto3" json:"features,omitempty"`
+	ClientStaticPubkey        []byte                 `protobuf:"bytes,7,opt,name=client_static_pubkey,json=clientStaticPubkey,proto3,oneof" json:"client_static_pubkey,omitempty"`
 	unknownFields             protoimpl.UnknownFields
 	sizeCache                 protoimpl.SizeCache
 }
@@ -3105,6 +3106,13 @@ func (x *PeerConnNoiseMsg1Pb) GetFeatures() []string {
 	return nil
 }
 
+func (x *PeerConnNoiseMsg1Pb) GetClientStaticPubkey() []byte {
+	if x != nil {
+		return x.ClientStaticPubkey
+	}
+	return nil
+}
+
 type PeerConnNoiseMsg2Pb struct {
 	state                     protoimpl.MessageState  `protogen:"open.v1"`
 	BNetworkName              string                  `protobuf:"bytes,1,opt,name=b_network_name,json=bNetworkName,proto3" json:"b_network_name,omitempty"`
@@ -3118,6 +3126,7 @@ type PeerConnNoiseMsg2Pb struct {
 	SecretProof_32            []byte                  `protobuf:"bytes,9,opt,name=secret_proof_32,json=secretProof32,proto3,oneof" json:"secret_proof_32,omitempty"`
 	ServerEncryptionAlgorithm string                  `protobuf:"bytes,10,opt,name=server_encryption_algorithm,json=serverEncryptionAlgorithm,proto3" json:"server_encryption_algorithm,omitempty"`
 	Features                  []string                `protobuf:"bytes,11,rep,name=features,proto3" json:"features,omitempty"`
+	EncryptedRootKey          []byte                  `protobuf:"bytes,12,opt,name=encrypted_root_key,json=encryptedRootKey,proto3,oneof" json:"encrypted_root_key,omitempty"`
 	unknownFields             protoimpl.UnknownFields
 	sizeCache                 protoimpl.SizeCache
 }
@@ -3229,12 +3238,20 @@ func (x *PeerConnNoiseMsg2Pb) GetFeatures() []string {
 	return nil
 }
 
+func (x *PeerConnNoiseMsg2Pb) GetEncryptedRootKey() []byte {
+	if x != nil {
+		return x.EncryptedRootKey
+	}
+	return nil
+}
+
 type RelayNoiseMsg1Pb struct {
 	state                     protoimpl.MessageState `protogen:"open.v1"`
 	Version                   uint32                 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
 	ASessionGeneration        *uint32                `protobuf:"varint,3,opt,name=a_session_generation,json=aSessionGeneration,proto3,oneof" json:"a_session_generation,omitempty"`
 	AConnId                   *common.UUID           `protobuf:"bytes,4,opt,name=a_conn_id,json=aConnId,proto3" json:"a_conn_id,omitempty"`
 	ClientEncryptionAlgorithm string                 `protobuf:"bytes,5,opt,name=client_encryption_algorithm,json=clientEncryptionAlgorithm,proto3" json:"client_encryption_algorithm,omitempty"`
+	ProtectedSession          bool                   `protobuf:"varint,6,opt,name=protected_session,json=protectedSession,proto3" json:"protected_session,omitempty"`
 	unknownFields             protoimpl.UnknownFields
 	sizeCache                 protoimpl.SizeCache
 }
@@ -3297,6 +3314,13 @@ func (x *RelayNoiseMsg1Pb) GetClientEncryptionAlgorithm() string {
 	return ""
 }
 
+func (x *RelayNoiseMsg1Pb) GetProtectedSession() bool {
+	if x != nil {
+		return x.ProtectedSession
+	}
+	return false
+}
+
 type RelayNoiseMsg2Pb struct {
 	state                     protoimpl.MessageState  `protogen:"open.v1"`
 	Action                    PeerConnSessionActionPb `protobuf:"varint,3,opt,name=action,proto3,enum=peer_rpc.PeerConnSessionActionPb" json:"action,omitempty"`
@@ -3306,6 +3330,7 @@ type RelayNoiseMsg2Pb struct {
 	BConnId                   *common.UUID            `protobuf:"bytes,7,opt,name=b_conn_id,json=bConnId,proto3" json:"b_conn_id,omitempty"`
 	AConnIdEcho               *common.UUID            `protobuf:"bytes,8,opt,name=a_conn_id_echo,json=aConnIdEcho,proto3" json:"a_conn_id_echo,omitempty"`
 	ServerEncryptionAlgorithm string                  `protobuf:"bytes,10,opt,name=server_encryption_algorithm,json=serverEncryptionAlgorithm,proto3" json:"server_encryption_algorithm,omitempty"`
+	ProtectedSession          bool                    `protobuf:"varint,11,opt,name=protected_session,json=protectedSession,proto3" json:"protected_session,omitempty"`
 	unknownFields             protoimpl.UnknownFields
 	sizeCache                 protoimpl.SizeCache
 }
@@ -3387,6 +3412,13 @@ func (x *RelayNoiseMsg2Pb) GetServerEncryptionAlgorithm() string {
 		return x.ServerEncryptionAlgorithm
 	}
 	return ""
+}
+
+func (x *RelayNoiseMsg2Pb) GetProtectedSession() bool {
+	if x != nil {
+		return x.ProtectedSession
+	}
+	return false
 }
 
 type PeerConnNoiseMsg3Pb struct {
@@ -3887,15 +3919,17 @@ const file_peer_rpc_proto_rawDesc = "" +
 	"\x15network_secret_digest\x18\x06 \x01(\fR\x13networkSecretDigest\"Y\n" +
 	"\vKcpConnData\x12$\n" +
 	"\x03src\x18\x01 \x01(\v2\x12.common.SocketAddrR\x03src\x12$\n" +
-	"\x03dst\x18\x04 \x01(\v2\x12.common.SocketAddrR\x03dst\"\xab\x02\n" +
+	"\x03dst\x18\x04 \x01(\v2\x12.common.SocketAddrR\x03dst\"\xfb\x02\n" +
 	"\x13PeerConnNoiseMsg1Pb\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\rR\aversion\x12$\n" +
 	"\x0ea_network_name\x18\x02 \x01(\tR\faNetworkName\x125\n" +
 	"\x14a_session_generation\x18\x03 \x01(\rH\x00R\x12aSessionGeneration\x88\x01\x01\x12(\n" +
 	"\ta_conn_id\x18\x04 \x01(\v2\f.common.UUIDR\aaConnId\x12>\n" +
 	"\x1bclient_encryption_algorithm\x18\x05 \x01(\tR\x19clientEncryptionAlgorithm\x12\x1a\n" +
-	"\bfeatures\x18\x06 \x03(\tR\bfeaturesB\x17\n" +
-	"\x15_a_session_generation\"\x99\x04\n" +
+	"\bfeatures\x18\x06 \x03(\tR\bfeatures\x125\n" +
+	"\x14client_static_pubkey\x18\a \x01(\fH\x01R\x12clientStaticPubkey\x88\x01\x01B\x17\n" +
+	"\x15_a_session_generationB\x17\n" +
+	"\x15_client_static_pubkey\"\xe3\x04\n" +
 	"\x13PeerConnNoiseMsg2Pb\x12$\n" +
 	"\x0eb_network_name\x18\x01 \x01(\tR\fbNetworkName\x12\x1b\n" +
 	"\trole_hint\x18\x02 \x01(\rR\broleHint\x129\n" +
@@ -3908,15 +3942,18 @@ const file_peer_rpc_proto_rawDesc = "" +
 	"\x0fsecret_proof_32\x18\t \x01(\fH\x01R\rsecretProof32\x88\x01\x01\x12>\n" +
 	"\x1bserver_encryption_algorithm\x18\n" +
 	" \x01(\tR\x19serverEncryptionAlgorithm\x12\x1a\n" +
-	"\bfeatures\x18\v \x03(\tR\bfeaturesB\x0e\n" +
+	"\bfeatures\x18\v \x03(\tR\bfeatures\x121\n" +
+	"\x12encrypted_root_key\x18\f \x01(\fH\x02R\x10encryptedRootKey\x88\x01\x01B\x0e\n" +
 	"\f_root_key_32B\x12\n" +
-	"\x10_secret_proof_32\"\xe6\x01\n" +
+	"\x10_secret_proof_32B\x15\n" +
+	"\x13_encrypted_root_key\"\x93\x02\n" +
 	"\x10RelayNoiseMsg1Pb\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\rR\aversion\x125\n" +
 	"\x14a_session_generation\x18\x03 \x01(\rH\x00R\x12aSessionGeneration\x88\x01\x01\x12(\n" +
 	"\ta_conn_id\x18\x04 \x01(\v2\f.common.UUIDR\aaConnId\x12>\n" +
-	"\x1bclient_encryption_algorithm\x18\x05 \x01(\tR\x19clientEncryptionAlgorithmB\x17\n" +
-	"\x15_a_session_generation\"\xf6\x02\n" +
+	"\x1bclient_encryption_algorithm\x18\x05 \x01(\tR\x19clientEncryptionAlgorithm\x12+\n" +
+	"\x11protected_session\x18\x06 \x01(\bR\x10protectedSessionB\x17\n" +
+	"\x15_a_session_generation\"\xa3\x03\n" +
 	"\x10RelayNoiseMsg2Pb\x129\n" +
 	"\x06action\x18\x03 \x01(\x0e2!.peer_rpc.PeerConnSessionActionPbR\x06action\x120\n" +
 	"\x14b_session_generation\x18\x04 \x01(\rR\x12bSessionGeneration\x12#\n" +
@@ -3925,7 +3962,8 @@ const file_peer_rpc_proto_rawDesc = "" +
 	"\tb_conn_id\x18\a \x01(\v2\f.common.UUIDR\abConnId\x121\n" +
 	"\x0ea_conn_id_echo\x18\b \x01(\v2\f.common.UUIDR\vaConnIdEcho\x12>\n" +
 	"\x1bserver_encryption_algorithm\x18\n" +
-	" \x01(\tR\x19serverEncryptionAlgorithmB\x0e\n" +
+	" \x01(\tR\x19serverEncryptionAlgorithm\x12+\n" +
+	"\x11protected_session\x18\v \x01(\bR\x10protectedSessionB\x0e\n" +
 	"\f_root_key_32\"\xe1\x01\n" +
 	"\x13PeerConnNoiseMsg3Pb\x121\n" +
 	"\x0ea_conn_id_echo\x18\x01 \x01(\v2\f.common.UUIDR\vaConnIdEcho\x121\n" +

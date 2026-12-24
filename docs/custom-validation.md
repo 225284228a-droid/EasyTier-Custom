@@ -2,6 +2,34 @@
 
 各轮合入与专项改动的验证范围、结果和未通过项，按时间倒序排列。改动说明见 [CUSTOM_CHANGES.md](CUSTOM_CHANGES.md)。
 
+## 官方主线 0e658556 合入验证（2026-12-24）
+
+将官方 `upstream/main` 从 `0009db4c` 升级到 `0e658556`（`v2.7.2-3-g0e658556`）并合入当前定制分支。合并前工作区已完整备份到桌面；原未提交 WIP 先提交为 `707d26b0`（`pre feat(parallel): pool multiple same-protocol manual addresses`），安全标签为 `pre-upstream-merge-2026-12-24`。
+
+### 结果
+
+- `cargo check -p easytier-core --tests`：**通过**。
+- `cargo check -p easytier -p easytier-web -p easytier-proto --tests`：**通过**。本机 Windows 需在 `vcvars64.bat` 环境中执行并设置 `CARGO_PROFILE_DEV_DEBUG=0`、`TMP/TEMP/TMPDIR` 指向 `target/tmp`；这是本机 MSVC `c1.dll`/`lib.exe` 对调试记录和用户 Temp 的环境限制，不涉及产品代码改动。
+- `cargo test -p easytier-proto`：**通过**，40 passed、2 ignored；`tests/field_numbers.rs` 4 passed。`upstream-fields.json` 已更新到 `0e658556` 并补录 11 个官方新字段。
+- `cargo test -p easytier-core --lib -- --test-threads=1`：**通过**，1384 passed、0 failed、1 ignored，用时 92.97 s。运行环境：`RUST_MIN_STACK=16777216`、`TMP/TEMP` 指向 `target/tmp`。说明：
+  - 本机默认 2 MB libtest 线程栈会让 `direct_connect_loop_dials_preferred_transport_before_failed_fallback` 栈溢出；该测试单独运行时 4 MB 及以上栈可通过。这是调试构建/Windows 测试线程的栈限制，不涉及断言放宽。
+  - `a_busy_pool_delivers_every_flow_both_ways` 是带 7 ms 人工限速的吞吐压力测试；`--test-threads=4` 并发跑全量时曾出现丢包（收到 4062 而期望 4037），单独运行和 `--test-threads=1` 串行全量均通过。保留为已知的测试资源竞争敏感性。
+- Go：`easytier-go/script/generate-proto.sh` 成功；`go test ./...` **全部通过**。
+- Web 前端：`frontend-lib` 与 `frontend` 的 protobuf TS 绑定由 `node easytier-web/frontend-lib/scripts/codegen-proto.mjs` 重新生成（生成目录被忽略）；`frontend-lib` vitest 20 files / 182 tests **通过**，`frontend` vitest 16 files / 233 tests **通过**。
+
+### 合并中修复的适配问题
+
+- `FlowHash` 迁移遗漏：`tunnel/flow_lanes.rs` 改用 `flow_hash` / `parse_flow_hash`。
+- 合入后测试适配：`PortForwardConfig` 的 `rule`/`comment` 结构、noise/普通握手 `encrypted-root-v1` 广告差异、direct 调度测试的 ring 模拟隧道识别、`OverlayRing` 穷举。
+- GUI 源码：移除 `easytier-gui/src-tauri/src/lib.rs` 在 `import_derp_map` 之后多出的一个 `}`（`cargo fmt --all` 解析时检出）；`cargo fmt --all -- --check` 现已通过。
+- 自定义并行发送在官方有界队列与队列延迟过期下的适配：并行池/并行成员发送等待容量而非立即 `BufferFull`，并为这些连接关闭队列延迟过期；普通/官方连接及 gateway/VPN portal 仍保持上游背压与过期策略。
+
+### 未在本轮验证/仍需注意
+
+- **WASM 产物未重新生成**：`easytier-go/internal/artifact/easytier_core.wasm` 和 `provenance.go` 仍是合入时上游带来的占位产物（provenance `469614084533781d4352668042a31594718f604a`），不是当前定制二进制的重新构建结果。合并后应运行 `go generate ./internal/artifact` 或 `Regenerate Go artifacts` 工作流刷新并提交。
+- 未运行：`cargo test -p easytier-web`、完整 `cargo test -p easytier`、Tauri GUI 检查/桌面构建、`vue-tsc` 与前端生产构建、浏览器 dashboard/central E2E、真实 Windows TUN/Wintun 运行测试、真实自定义节点互通与官方节点互通测试。
+- `cargo fmt --all` 已在本轮收尾时执行以统一格式；未运行 clippy。
+
 ## 兼容层清理与并行传输改进验证（2026-10-27）
 
 在 Windows 本机运行，覆盖 P2P 伪装策略合并、并行发送计划、调度与重排、送达速率带宽估计和地球服务端汇总。

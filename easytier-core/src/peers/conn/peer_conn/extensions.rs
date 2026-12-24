@@ -4,7 +4,13 @@ use std::sync::Arc;
 
 use super::super::{cleanup_policy::CleanupPolicyPair, parallel};
 use super::{PeerConn, PeerConnectionOrigin};
-use crate::{packet::ZCPacket, tunnel::TunnelError};
+use crate::{
+    packet::ZCPacket,
+    tunnel::{
+        TunnelError,
+        mpsc::{PacketPermit, ReservedPacketPermit},
+    },
+};
 
 impl PeerConn {
     pub(crate) fn origin(&self) -> PeerConnectionOrigin {
@@ -109,6 +115,7 @@ impl PeerConn {
         let handshake_offer = parallel::remote_offer(features)?;
         parallel::tx_epoch(features)?;
         if self.is_attached()
+            || self.origin == PeerConnectionOrigin::OverlayRing
             || self.tunnel_info.as_ref().is_none_or(|t| {
                 matches!(
                     t.tunnel_type.rsplit('-').next(),
@@ -150,16 +157,18 @@ impl PeerConn {
         self.throughput.delivered_tx_bps()
     }
 
-    pub(crate) async fn reserve_send(
-        &self,
-    ) -> Result<tokio::sync::mpsc::OwnedPermit<ZCPacket>, TunnelError> {
-        self.sink.reserve_owned().await
+    pub(crate) async fn reserve_send(&self) -> Result<ReservedPacketPermit, TunnelError> {
+        self.sink.reserve_packet_owned().await
+    }
+
+    pub(crate) fn disable_queue_expiry(&self) {
+        self.sink.disable_queue_expiry();
     }
 
     /// A slot in the send queue if one is free now; full and closed alike
     /// yield none.
-    pub(crate) fn try_reserve_send(&self) -> Option<tokio::sync::mpsc::Permit<'_, ZCPacket>> {
-        self.sink.try_reserve()
+    pub(crate) fn try_reserve_send(&self) -> Option<PacketPermit<'_>> {
+        self.sink.try_reserve_packet()
     }
 
     /// Free send-queue slots right now, for diagnostics.

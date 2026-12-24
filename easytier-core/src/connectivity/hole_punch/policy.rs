@@ -44,7 +44,8 @@ pub fn should_try_p2p_with_peer(
 ) -> bool {
     feature_flag
         .map(|flag| {
-            (allow_public_server || !flag.is_public_server)
+            flag.overlay_owner_peer_id.is_none()
+                && (allow_public_server || !flag.is_public_server)
                 && (!local_disable_p2p || flag.need_p2p)
                 && (!flag.disable_p2p || local_need_p2p)
         })
@@ -127,6 +128,27 @@ pub fn p2p_engine_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backoff_saturates_and_can_rollback() {
+        let mut backoff = BackOff::new(vec![10, 20]);
+
+        assert_eq!(backoff.next_backoff(), 10);
+        assert_eq!(backoff.next_backoff(), 20);
+        assert_eq!(backoff.next_backoff(), 20);
+        backoff.rollback();
+        assert_eq!(backoff.next_backoff(), 10);
+    }
+
+    #[test]
+    fn overlay_peers_never_trigger_p2p() {
+        let overlay = PeerFeatureFlag {
+            overlay_owner_peer_id: Some(1),
+            need_p2p: true,
+            ..Default::default()
+        };
+        assert!(!should_try_p2p_with_peer(Some(&overlay), true, false, true));
+    }
 
     #[test]
     fn lazy_background_p2p_requires_need_p2p() {

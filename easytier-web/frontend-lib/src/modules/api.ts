@@ -68,7 +68,11 @@ export interface GetNetworkMetasResponse {
     metas: Record<string, NetworkMeta>;
 }
 
-export interface RemoteClient {
+export interface DerpMapApi {
+    import_derp_map(source: string): Promise<string[]>;
+}
+
+export interface RemoteClient extends DerpMapApi {
     readonly scope?: string;
     observe_local_configs?(): Promise<LocalConfigSnapshot>;
     patch_local_config?(request: LocalConfigPatchRequest): Promise<LocalConfigPatchResult | LocalConfigSnapshot>;

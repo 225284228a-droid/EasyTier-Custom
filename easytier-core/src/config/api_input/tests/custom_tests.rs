@@ -15,6 +15,7 @@ fn port_forward(
         dst_ip: dst_ip.to_owned(),
         dst_port,
         proto: "tcp".to_owned(),
+        comment: None,
     }
 }
 
@@ -27,10 +28,10 @@ fn port_forwards_parse_ip_and_port_separately_and_survive_ipv6() {
     ];
     let forwards = config.gen_config().unwrap().get_port_forwards();
     assert_eq!(forwards.len(), 2);
-    assert_eq!(forwards[0].bind_addr.to_string(), "10.0.0.1:8080");
-    assert_eq!(forwards[1].bind_addr.to_string(), "[fe80::1]:8080");
-    assert_eq!(forwards[1].dst_addr.to_string(), "[2001:db8::1]:443");
-    assert_eq!(forwards[1].proto, "tcp");
+    assert_eq!(forwards[0].rule.bind_addr.to_string(), "10.0.0.1:8080");
+    assert_eq!(forwards[1].rule.bind_addr.to_string(), "[fe80::1]:8080");
+    assert_eq!(forwards[1].rule.dst_addr.to_string(), "[2001:db8::1]:443");
+    assert_eq!(forwards[1].rule.proto, "tcp");
 }
 
 #[test]
@@ -57,7 +58,7 @@ fn blank_port_forward_rows_are_skipped_but_invalid_rules_error() {
     config.port_forwards = vec![port_forward("127.0.0.1", 0, "10.88.0.8", 80)];
     let forwards = config.gen_config().unwrap().get_port_forwards();
     assert_eq!(forwards.len(), 1);
-    assert_eq!(forwards[0].bind_addr.to_string(), "127.0.0.1:0");
+    assert_eq!(forwards[0].rule.bind_addr.to_string(), "127.0.0.1:0");
 
     let mut config = standalone_config();
     let mut rule = port_forward("10.0.0.1", 8080, "192.168.1.2", 80);
@@ -86,19 +87,20 @@ fn port_forward_read_back_round_trip_preserves_ipv6_rules() {
         port_forwards: forwards
             .iter()
             .map(|f| manage::PortForwardConfig {
-                proto: f.proto.clone(),
-                bind_ip: f.bind_addr.ip().to_string(),
-                bind_port: f.bind_addr.port() as u32,
-                dst_ip: f.dst_addr.ip().to_string(),
-                dst_port: f.dst_addr.port() as u32,
+                proto: f.rule.proto.clone(),
+                bind_ip: f.rule.bind_addr.ip().to_string(),
+                bind_port: f.rule.bind_addr.port() as u32,
+                dst_ip: f.rule.dst_addr.ip().to_string(),
+                dst_port: f.rule.dst_addr.port() as u32,
+                comment: f.comment.clone(),
             })
             .collect(),
         ..standalone_config()
     };
     let forwards = round_tripped.gen_config().unwrap().get_port_forwards();
     assert_eq!(forwards.len(), 1);
-    assert_eq!(forwards[0].bind_addr.to_string(), "[fe80::1]:8080");
-    assert_eq!(forwards[0].dst_addr.to_string(), "[2001:db8::1]:443");
+    assert_eq!(forwards[0].rule.bind_addr.to_string(), "[fe80::1]:8080");
+    assert_eq!(forwards[0].rule.dst_addr.to_string(), "[2001:db8::1]:443");
 }
 
 #[cfg(feature = "config-write")]

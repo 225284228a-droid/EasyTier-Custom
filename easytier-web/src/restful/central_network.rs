@@ -41,10 +41,6 @@ pub(super) fn convert_error(error: CentralNetworkServiceError) -> HttpHandleErro
     )
 }
 
-fn user_id(auth_session: &AuthSession) -> Result<i32, HttpHandleError> {
-    authed_user_id(auth_session)
-}
-
 #[derive(Debug, serde::Deserialize)]
 struct CreateNetworkJsonReq {
     settings: NetworkSettings,
@@ -135,7 +131,7 @@ impl CentralNetworkApi {
         Extension(service): Service,
     ) -> Result<Json<ListNetworksJsonResp>, HttpHandleError> {
         let networks = service
-            .list_networks(user_id(&auth)?)
+            .list_networks(authed_user_id(&auth).await?)
             .await
             .map_err(convert_error)?;
         Ok(Json(ListNetworksJsonResp { networks }))
@@ -147,7 +143,11 @@ impl CentralNetworkApi {
         Json(request): Json<CreateNetworkJsonReq>,
     ) -> Result<Json<NetworkDetail>, HttpHandleError> {
         service
-            .create_network(user_id(&auth)?, request.settings, request.network_secret)
+            .create_network(
+                authed_user_id(&auth).await?,
+                request.settings,
+                request.network_secret,
+            )
             .await
             .map(Json)
             .map_err(convert_error)
@@ -159,7 +159,7 @@ impl CentralNetworkApi {
         Path(network_id): Path<Uuid>,
     ) -> Result<Json<NetworkDetail>, HttpHandleError> {
         service
-            .get_network(user_id(&auth)?, network_id)
+            .get_network(authed_user_id(&auth).await?, network_id)
             .await
             .map(Json)
             .map_err(convert_error)
@@ -172,7 +172,7 @@ impl CentralNetworkApi {
         Json(request): Json<UpdateNetworkReq>,
     ) -> Result<Json<NetworkDetail>, HttpHandleError> {
         service
-            .update_network(user_id(&auth)?, network_id, request)
+            .update_network(authed_user_id(&auth).await?, network_id, request)
             .await
             .map(Json)
             .map_err(convert_error)
@@ -184,7 +184,7 @@ impl CentralNetworkApi {
         Path(network_id): Path<Uuid>,
     ) -> Result<StatusCode, HttpHandleError> {
         service
-            .delete_network(user_id(&auth)?, network_id)
+            .delete_network(authed_user_id(&auth).await?, network_id)
             .await
             .map_err(convert_error)?;
         Ok(StatusCode::NO_CONTENT)
@@ -196,7 +196,7 @@ impl CentralNetworkApi {
         Path(network_id): Path<Uuid>,
     ) -> Result<Json<MembersView>, HttpHandleError> {
         service
-            .list_members(user_id(&auth)?, network_id)
+            .list_members(authed_user_id(&auth).await?, network_id)
             .await
             .map(Json)
             .map_err(convert_error)
@@ -209,7 +209,7 @@ impl CentralNetworkApi {
         Json(request): Json<AddMembersReq>,
     ) -> Result<StatusCode, HttpHandleError> {
         service
-            .add_members(user_id(&auth)?, network_id, request)
+            .add_members(authed_user_id(&auth).await?, network_id, request)
             .await
             .map_err(convert_error)?;
         Ok(StatusCode::NO_CONTENT)
@@ -222,7 +222,7 @@ impl CentralNetworkApi {
         Json(request): Json<UpdateMemberReq>,
     ) -> Result<Json<MemberInfo>, HttpHandleError> {
         service
-            .update_member(user_id(&auth)?, network_id, device_id, request)
+            .update_member(authed_user_id(&auth).await?, network_id, device_id, request)
             .await
             .map(Json)
             .map_err(convert_error)
@@ -234,7 +234,7 @@ impl CentralNetworkApi {
         Path((network_id, device_id)): Path<(Uuid, Uuid)>,
     ) -> Result<StatusCode, HttpHandleError> {
         service
-            .remove_member(user_id(&auth)?, network_id, device_id)
+            .remove_member(authed_user_id(&auth).await?, network_id, device_id)
             .await
             .map_err(convert_error)?;
         Ok(StatusCode::NO_CONTENT)
@@ -246,7 +246,7 @@ impl CentralNetworkApi {
         Path((network_id, device_id)): Path<(Uuid, Uuid)>,
     ) -> Result<Json<easytier::common::config::NetworkConfig>, HttpHandleError> {
         service
-            .get_member_config(user_id(&auth)?, network_id, device_id)
+            .get_member_config(authed_user_id(&auth).await?, network_id, device_id)
             .await
             .map(Json)
             .map_err(convert_error)
@@ -259,7 +259,12 @@ impl CentralNetworkApi {
         Json(request): Json<SetMemberConfigJsonReq>,
     ) -> Result<Json<MemberInfo>, HttpHandleError> {
         service
-            .set_member_config(user_id(&auth)?, network_id, device_id, request.config)
+            .set_member_config(
+                authed_user_id(&auth).await?,
+                network_id,
+                device_id,
+                request.config,
+            )
             .await
             .map(Json)
             .map_err(convert_error)
@@ -271,7 +276,7 @@ impl CentralNetworkApi {
         Path((network_id, device_id)): Path<(Uuid, Uuid)>,
     ) -> Result<StatusCode, HttpHandleError> {
         service
-            .clear_member_config(user_id(&auth)?, network_id, device_id)
+            .clear_member_config(authed_user_id(&auth).await?, network_id, device_id)
             .await
             .map_err(convert_error)?;
         Ok(StatusCode::NO_CONTENT)
@@ -283,7 +288,7 @@ impl CentralNetworkApi {
         Path(network_id): Path<Uuid>,
     ) -> Result<Json<ListCredentialsJsonResp>, HttpHandleError> {
         let credentials = service
-            .list_credentials(user_id(&auth)?, network_id)
+            .list_credentials(authed_user_id(&auth).await?, network_id)
             .await
             .map_err(convert_error)?;
         Ok(Json(ListCredentialsJsonResp { credentials }))
@@ -296,7 +301,7 @@ impl CentralNetworkApi {
         Json(request): Json<GenerateCredentialReq>,
     ) -> Result<Json<NetworkCredentialInfo>, HttpHandleError> {
         service
-            .generate_credential(user_id(&auth)?, network_id, request)
+            .generate_credential(authed_user_id(&auth).await?, network_id, request)
             .await
             .map(Json)
             .map_err(convert_error)
@@ -308,7 +313,7 @@ impl CentralNetworkApi {
         Path((network_id, credential_id)): Path<(Uuid, String)>,
     ) -> Result<StatusCode, HttpHandleError> {
         service
-            .revoke_credential(user_id(&auth)?, network_id, &credential_id)
+            .revoke_credential(authed_user_id(&auth).await?, network_id, &credential_id)
             .await
             .map_err(convert_error)?;
         Ok(StatusCode::NO_CONTENT)
@@ -319,7 +324,7 @@ impl CentralNetworkApi {
         Extension(service): Service,
     ) -> Result<Json<MeshMembersJsonResp>, HttpHandleError> {
         let members = service
-            .mesh_members(user_id(&auth)?)
+            .mesh_members(authed_user_id(&auth).await?)
             .await
             .map_err(convert_error)?;
         Ok(Json(MeshMembersJsonResp { members }))
@@ -331,7 +336,11 @@ impl CentralNetworkApi {
         Json(request): Json<ApplyCoreJsonReq>,
     ) -> Result<Json<ApplyCoreJsonResp>, HttpHandleError> {
         let results = service
-            .apply_core_change(user_id(&auth)?, &request.network_name, request.change)
+            .apply_core_change(
+                authed_user_id(&auth).await?,
+                &request.network_name,
+                request.change,
+            )
             .await
             .map_err(convert_error)?;
         Ok(Json(ApplyCoreJsonResp { results }))
@@ -342,7 +351,7 @@ impl CentralNetworkApi {
         Extension(service): Service,
     ) -> Result<Json<MeshNetworksJsonResp>, HttpHandleError> {
         let networks = service
-            .list_mesh_networks(user_id(&auth)?)
+            .list_mesh_networks(authed_user_id(&auth).await?)
             .await
             .map_err(convert_error)?;
         Ok(Json(MeshNetworksJsonResp { networks }))
@@ -354,7 +363,7 @@ impl CentralNetworkApi {
         Json(request): Json<CreateMeshNetworkReq>,
     ) -> Result<Json<JoinJsonResp>, HttpHandleError> {
         let results = service
-            .create_mesh_network(user_id(&auth)?, request)
+            .create_mesh_network(authed_user_id(&auth).await?, request)
             .await
             .map_err(convert_error)?;
         Ok(Json(JoinJsonResp { results }))
@@ -366,7 +375,7 @@ impl CentralNetworkApi {
         Path(network_name): Path<String>,
     ) -> Result<Json<MeshNetworkView>, HttpHandleError> {
         service
-            .get_mesh_network(user_id(&auth)?, &network_name)
+            .get_mesh_network(authed_user_id(&auth).await?, &network_name)
             .await
             .map(Json)
             .map_err(convert_error)
@@ -378,7 +387,7 @@ impl CentralNetworkApi {
         Path(network_name): Path<String>,
     ) -> Result<Json<ApplyCoreJsonResp>, HttpHandleError> {
         let results = service
-            .delete_mesh_network(user_id(&auth)?, &network_name)
+            .delete_mesh_network(authed_user_id(&auth).await?, &network_name)
             .await
             .map_err(convert_error)?;
         Ok(Json(ApplyCoreJsonResp { results }))
@@ -391,7 +400,7 @@ impl CentralNetworkApi {
         Json(preset): Json<Preset>,
     ) -> Result<Json<MeshNetworkView>, HttpHandleError> {
         service
-            .save_mesh_preset(user_id(&auth)?, &network_name, preset)
+            .save_mesh_preset(authed_user_id(&auth).await?, &network_name, preset)
             .await
             .map(Json)
             .map_err(convert_error)
@@ -404,7 +413,7 @@ impl CentralNetworkApi {
         Json(request): Json<AutoJoinJsonReq>,
     ) -> Result<Json<MeshNetworkView>, HttpHandleError> {
         service
-            .set_mesh_auto_join(user_id(&auth)?, &network_name, request.enabled)
+            .set_mesh_auto_join(authed_user_id(&auth).await?, &network_name, request.enabled)
             .await
             .map(Json)
             .map_err(convert_error)
@@ -417,7 +426,11 @@ impl CentralNetworkApi {
         Json(request): Json<JoinJsonReq>,
     ) -> Result<Json<JoinJsonResp>, HttpHandleError> {
         let results = service
-            .join_mesh_devices(user_id(&auth)?, &network_name, &request.devices)
+            .join_mesh_devices(
+                authed_user_id(&auth).await?,
+                &network_name,
+                &request.devices,
+            )
             .await
             .map_err(convert_error)?;
         Ok(Json(JoinJsonResp { results }))
@@ -429,7 +442,11 @@ impl CentralNetworkApi {
         Json(request): Json<ApplyAdvancedJsonReq>,
     ) -> Result<Json<ApplyCoreJsonResp>, HttpHandleError> {
         let results = service
-            .apply_mesh_advanced(user_id(&auth)?, &request.network_name, request.change)
+            .apply_mesh_advanced(
+                authed_user_id(&auth).await?,
+                &request.network_name,
+                request.change,
+            )
             .await
             .map_err(convert_error)?;
         Ok(Json(ApplyCoreJsonResp { results }))
@@ -441,7 +458,7 @@ impl CentralNetworkApi {
         Path(network_name): Path<String>,
     ) -> Result<Json<NetworkAclView>, HttpHandleError> {
         service
-            .get_mesh_network_acl(user_id(&auth)?, &network_name)
+            .get_mesh_network_acl(authed_user_id(&auth).await?, &network_name)
             .await
             .map(Json)
             .map_err(convert_error)
@@ -454,7 +471,7 @@ impl CentralNetworkApi {
         Json(request): Json<NetworkAclJsonReq>,
     ) -> Result<Json<ApplyCoreJsonResp>, HttpHandleError> {
         let results = service
-            .set_mesh_network_acl(user_id(&auth)?, &network_name, request.acl)
+            .set_mesh_network_acl(authed_user_id(&auth).await?, &network_name, request.acl)
             .await
             .map_err(convert_error)?;
         Ok(Json(ApplyCoreJsonResp { results }))
@@ -467,7 +484,12 @@ impl CentralNetworkApi {
         Json(request): Json<LockJsonReq>,
     ) -> Result<StatusCode, HttpHandleError> {
         service
-            .set_mesh_lock(user_id(&auth)?, device_id, instance_id, request.locked)
+            .set_mesh_lock(
+                authed_user_id(&auth).await?,
+                device_id,
+                instance_id,
+                request.locked,
+            )
             .await
             .map_err(convert_error)?;
         Ok(StatusCode::NO_CONTENT)

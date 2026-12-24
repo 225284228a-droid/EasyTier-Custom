@@ -6,11 +6,21 @@
 
 - 上游仓库：https://github.com/EasyTier/EasyTier
 - 本项目仓库：https://github.com/225284228a-droid/EasyTier-Custom
-- 最近已合入的上游基线：`0009db4c226b3c34b0ec5350ec9dfba83252f5da`（2026-11-14 合入）。
+- 最近已合入的上游基线：`0e6585566004b6df80395eaa4b4ec07e1395033b`（`v2.7.2-3-g0e658556`，2026-12-24 合入）；上一基线为 `0009db4c226b3c34b0ec5350ec9dfba83252f5da`（2026-11-14 合入）。
 - 开源协议与该上游版本一致：GNU Lesser General Public License v3.0（LGPL-3.0），见根目录 [LICENSE](../LICENSE)。保留上游历史、作者归属及第三方组件各自的许可证；本项目修改按同一项目许可证发布。
 - 本文对比上述固定基线，不把“尚未合入上游后续提交”当作本项目主动删除的功能。
 
 ## 相对原版的主要改动
+
+### 官方主线合入（2026-12-24）
+
+- 上游基线由 `0009db4c`（2026-11-14）升级到 `0e658556`（`v2.7.2-3-g0e658556`，2026-12-24）；合入上游自上一基线以来的 97 个提交。
+- 新增并保留官方能力：DERP/overlay 无地址中继与发现、加密 root 的 XX 会话及降级保护、准入后提交的共享 session、relay 重授权、每网络共享发送队列与 RPC 批处理、`FlowHash` 流亲和、原生按域名 DNS 集成、Windows `SIO_RCVALL` UDP 广播捕获，以及对应的 Web/GUI/CLI/配置字段。
+- 兼容边界：官方节点继续走官方传输、握手与单连接选择；本分支的定制握手 features、自定义 PacketType、并行/伪装/带宽/FEC 等只在双方能力协商成功后启用。官方节点不接收定制字段或自定义帧。
+- 旧定制版本不作为兼容目标（官方主线本身也不保留旧 LTS）：旧 `p2p-*` 能力、旧 root/会话行为按官方 legacy/升级路径处理。同一网络升级时，请让所有定制节点升级到本版本；不要在同一网络中混用早期定制发行版。
+- 自定义默认值保持不变：`private_mode` 默认 `true`、`default_protocol` 默认 `udp`、冗余连接清理默认开启、HTTP3 FEC 默认开启；官方原版内核按官方默认值运行。定制 Web 控制台在同步网络核心设置时，仍会按项目既有策略把未显式设置 `private_mode` 的官方节点补为 `true`（预期行为），不会写入其他定制字段。
+- 本地 TOML 持久化管理、去中心化网页控制台、多配置服务器、HTTP3/WSS 传输与伪装、同协议多连接、带宽 v2、HTTP3 FEC、P2P 策略/冗余清理、实验性 TCP 对称 NAT 预测继续保留。控制台仍在当前分支中，并支持管理官方原版内核；官方新增字段（端口转发备注/作用域、DERP 配置、设备作用域等）由合并后的官方 Web 代码与定制控制台共同支持。
+- 源树中官方新增的 `docs/overlay-peers.md`、`easytier/docs/peer_session_root_key_protection.md` 等文档随上游保留；本说明与 `custom-validation.md` 记录定制部分。
 
 ### 多个手动地址同时并发（2026-11-20）
 
@@ -182,7 +192,7 @@
 | 顶层 `advanced_sync_at` | 未设置 | 控制台最后一次批量下发高级设置（功能开关、传输参数）的 UTC Unix 毫秒；多个控制台据此排序，运行时不使用 |
 | 顶层 `instance_name` | 网络名称 | 配置的显示名称；控制台把网络显示名称写在这里，设备显示配置时用它，不影响组网 |
 | `[flags] default_protocol` | `"udp"` | 自动P2P优先 UDP，协商伪装时优先 HTTP3 |
-| `[flags] private_mode` | 定制内核 `true`；官方内核保持官方默认 | 网页按能力显示默认值，默认不写入配置；官方节点没有定制能力标记时显示并沿用官方默认 `false` |
+| `[flags] private_mode` | 定制内核 `true`；官方内核保持官方默认 | 网页按能力显示默认值，默认不写入配置；官方节点没有定制能力标记时显示并沿用官方默认 `false`。定制 Web 控制台同步网络核心设置时，可能按既有策略把未显式设置的官方节点副本补为 `true`（预期行为） |
 | `[flags] p2p_disguise_mode` | `"prefer"` | 自动 P2P 伪装策略；取值为 `prefer`、`off`、`disabled`、`only`，默认策略可省略 |
 | `[flags] close_redundant_conns_when_disguised` | `true` | 双方协商并验证连接可用后，优先保留手动锚点、同协议手动连接及并发槽位；否则优先 WSS/HTTP3（显式禁止伪装除外），清理较低优先级自动连接 |
 
@@ -190,7 +200,7 @@
 
 配置标志使用 schema 生成的 `Flags` / `FlagsPatch`、CLI 和管理表单。网页生成 TOML 时会省略与目标默认值相同的表单值，减少冗余；能改变行为的显式 `false`、有意义的 `0`，以及用于关闭隐式默认的空 `listeners`、`routes` 仍会保留。`private_mode` 的定制默认值为 `true`，由能力 `config:private-mode-default-true-v1` 声明；网页将该默认留空，由内核应用。官方节点没有此能力时，网页显示 `false` 并继续交给官方内核按官方默认处理。用户明确修改后，值仍作为显式字段发送。
 
-定制内核以 `[flags].p2p_disguise_mode` 保存一个伪装策略：`prefer` 在双方都偏好或一方要求时协商伪装，并允许回退普通 TCP/UDP；`off` 不主动发起伪装，但仍接受对端要求；`disabled` 禁止自动伪装；`only` 要求自动 P2P 只使用伪装。默认 `prefer` 不写入 TOML。官方节点不会收到不支持的定制策略字段。GUI/Web 使用紧凑下拉框编辑这四种模式。早期版本的三个布尔字段（`prefer_wss_http3_for_p2p`、`disable_wss_http3_for_p2p`、`only_use_wss_http3_for_hole_punching`）已删除：TOML 文件仍含这些字段时，加载时换算为对应模式（文件已写模式时以模式为准），下次保存只写模式；`disable` 与 `only` 同时为 `true` 时加载报错。对应的 CLI 参数、管理 API 字段和 `config:` 能力标识不再提供，protobuf 编号保留占用；只认旧字段的早期定制节点需升级后才能在网页中编辑伪装策略。
+定制内核以 `[flags].p2p_disguise_mode` 保存一个伪装策略：`prefer` 在双方都偏好或一方要求时协商伪装，并允许回退普通 TCP/UDP；`off` 不主动发起伪装，但仍接受对端要求；`disabled` 禁止自动伪装；`only` 要求自动 P2P 只使用伪装。默认 `prefer` 不写入 TOML。官方节点不会收到不支持的定制策略字段。GUI/Web 使用紧凑下拉框编辑这四种模式。早期版本的三个布尔字段（`prefer_wss_http3_for_p2p`、`disable_wss_http3_for_p2p`、`only_use_wss_http3_for_hole_punching`）已删除，**不再从 TOML 迁移**；旧配置请改为 `p2p_disguise_mode`。对应的 CLI 参数、管理 API 字段和 `config:` 能力标识不再提供；protobuf 编号保留占用，仅用于和当前版本的线协议能力协商，不再作为配置入口。旧定制节点不在当前版本的兼容范围内。
 
 
 已合入官方 UDP 绑定的虚拟端口所有权和分片缓存：未先发送的绑定 socket 可接收数据；关闭后重绑不会接收旧绑定的残留分片。`PeerPacketFilterResult::PassBatch` 中的包按原顺序从产生批次的下一个过滤器继续处理。本地实际监听端口的防回环检查与上述虚拟端口所有权共同生效。
@@ -212,8 +222,8 @@ cargo build --release --locked -p easytier
 Git 历史保留了上游提交与本项目提交。克隆后可查看完整差异与变更记录：
 
 ```sh
-git diff 99db92a3aeb3109efe1ace5a4a3e2a1bf3840ed7 HEAD
-git log --oneline 99db92a3aeb3109efe1ace5a4a3e2a1bf3840ed7..HEAD
+git diff 0e6585566004b6df80395eaa4b4ec07e1395033b HEAD
+git log --oneline 0e6585566004b6df80395eaa4b4ec07e1395033b..HEAD
 ```
 
 原版 README 的安装脚本、官方 Web 服务、发布下载、徽章和赞助链接仍指向上游。使用本项目功能请构建本仓库，问题请提交到本项目 Issues。

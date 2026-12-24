@@ -10,7 +10,7 @@ on:
       version:
         description: 'Version tag for this draft release'
         type: string
-        default: 'v2.7.0'
+        default: 'v2.7.2'
         required: true
       make_latest:
         description: 'Mark this release as latest when published'

@@ -53,6 +53,8 @@ onMounted(() => {
 // --- a new network: only the name is required ---
 
 const protos = NetworkTypes.PEER_PROTOCOLS;
+// DERP is a discovery and relay endpoint, not a listener transport.
+const listenerProtos = Object.fromEntries(Object.entries(protos).filter(([proto]) => proto !== 'derp'));
 const createVisible = ref(false);
 const creating = ref(false);
 const form = ref({ network_name: '', display_name: '', network_secret: '', no_password: false, secure_mode: false, virtual_subnet: '' });
@@ -240,10 +242,10 @@ const create = async () => {
                         <label for="create-peers" class="text-sm">{{ t('initial_nodes') }}</label>
                         <span class="pi pi-question-circle text-sm" v-tooltip="t('initial_nodes_help')"></span>
                     </div>
-                    <UrlListInput id="create-peers" v-model="peers" :protos="protos" default-url="tcp://:11010"
+                    <UrlListInput id="create-peers" v-model="peers" :protos="protos" :derp-map-api="props.api" default-url="tcp://:11010"
                         :add-label="t('add_initial_node')" :placeholder="t('initial_node_placeholder')" />
                     <label for="create-listeners" class="text-sm">{{ t('web.mesh_network.listeners') }}</label>
-                    <UrlListInput id="create-listeners" v-model="listeners" :protos="protos" default-url="tcp://0.0.0.0:11010"
+                    <UrlListInput id="create-listeners" v-model="listeners" :protos="listenerProtos" default-url="tcp://0.0.0.0:11010"
                         :add-label="t('web.common.add')" placeholder="tcp://0.0.0.0:11010" />
                 </fieldset>
                 <fieldset class="create-group">

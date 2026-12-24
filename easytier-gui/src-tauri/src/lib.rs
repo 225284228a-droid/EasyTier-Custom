@@ -116,6 +116,46 @@ fn parse_config_server_urls(raw: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
+static GUI_EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+static GUI_EXIT_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+async fn stop_local_instances() -> anyhow::Result<()> {
+    let manager = INSTANCE_MANAGER.write().await.take();
+    drop(RPC_SERVER.lock().await.take());
+    drop(WEB_CLIENT.write().await.take());
+    if let Some(manager) = manager {
+        let _mutation = manager.mutation_lock().lock_owned().await;
+        let stopped = manager.retain_network_instances(&[]).await;
+        manager.wait().await;
+        stopped?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn listen_for_exit_signals(app: AppHandle) -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let (mut terminate, mut interrupt) = tauri::async_runtime::block_on(async {
+        Ok::<_, std::io::Error>((
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::interrupt())?,
+        ))
+    })?;
+    tauri::async_runtime::spawn(async move {
+        tokio::select! {
+            _ = terminate.recv() => {},
+            _ = interrupt.recv() => {},
+        }
+        app.exit(0);
+    });
+    Ok(())
+}
+
 macro_rules! get_client_manager {
     () => {{
         let guard = CLIENT_MANAGER
@@ -333,6 +373,11 @@ async fn mobile_network_profile(
 }
 
 #[tauri::command]
+async fn import_derp_map(source: String) -> Result<Vec<String>, easytier::derp_map::ImportError> {
+    easytier::derp_map::import(&source, easytier::derp_map::ImportMode::Local).await
+}
+
+#[tauri::command]
 async fn get_network_metas(
     instance_ids: Vec<uuid::Uuid>,
 ) -> Result<manager::GetNetworkMetasResponse, String> {
@@ -447,6 +492,10 @@ async fn init_rpc_connection(
     config_dir: Option<String>,
 ) -> Result<(), String> {
     let _lifecycle = BACKEND_LIFECYCLE.lock().await;
+    #[cfg(target_os = "linux")]
+    if GUI_EXITING.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("EasyTier is shutting down".to_string());
+    }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if is_normal_mode {
         let status = tokio::task::spawn_blocking(service::status)
@@ -940,6 +989,11 @@ pub fn run_gui() -> std::process::ExitCode {
     setup_panic_handler();
     easytier::utils::init_crypto_provider();
 
+    #[cfg(target_os = "linux")]
+    if let Err(error) = easytier::instance::dns_server::recover_system_dns_at_startup() {
+        eprintln!("Could not restore system DNS before startup: {error}");
+    }
+
     let mut builder = tauri::Builder::default();
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -961,6 +1015,8 @@ pub fn run_gui() -> std::process::ExitCode {
     builder = builder
         .plugin(tauri_plugin_os::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_vpnservice::init());
@@ -968,8 +1024,11 @@ pub fn run_gui() -> std::process::ExitCode {
     let app = builder
         .setup(|app| {
             #[cfg(target_os = "linux")]
-            if linux_tray::is_controlled() {
-                linux_tray::listen(app.handle().clone())?;
+            {
+                listen_for_exit_signals(app.handle().clone())?;
+                if linux_tray::is_controlled() {
+                    linux_tray::listen(app.handle().clone())?;
+                }
             }
 
             // for logging config
@@ -1030,6 +1089,7 @@ pub fn run_gui() -> std::process::ExitCode {
             easytier_version,
             set_dock_visibility,
             list_network_instance_ids,
+            import_derp_map,
             validate_config,
             mobile_network_profile,
             get_network_metas,
@@ -1059,7 +1119,32 @@ pub fn run_gui() -> std::process::ExitCode {
         .build(tauri::generate_context!())
         .unwrap();
 
-    app.run(|_app, _event| {});
+    app.run(|_app, _event| {
+        #[cfg(target_os = "linux")]
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = _event {
+            use std::sync::atomic::Ordering;
+
+            if GUI_EXIT_READY.load(Ordering::Acquire) {
+                return;
+            }
+            api.prevent_exit();
+            if GUI_EXITING.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let app = _app.clone();
+            tauri::async_runtime::spawn(async move {
+                let code = match stop_local_instances().await {
+                    Ok(()) => code.unwrap_or(0),
+                    Err(error) => {
+                        eprintln!("Failed to stop EasyTier networks: {error:#}");
+                        1
+                    }
+                };
+                GUI_EXIT_READY.store(true, Ordering::Release);
+                app.exit(code);
+            });
+        }
+    });
 
     std::process::ExitCode::SUCCESS
 }

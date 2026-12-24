@@ -89,6 +89,7 @@ fn build_foreign_peer_context(
 ) -> Arc<CorePeerContext> {
     let parent_context_dyn: ArcPeerContext = parent_context.clone();
     let parent_flags = parent_context_dyn.flags();
+    flags.disable_relay_data = !relay_data;
     flags.disable_relay_kcp = !parent_flags.enable_relay_foreign_network_kcp;
     flags.disable_relay_quic = !parent_flags.enable_relay_foreign_network_quic;
     flags.socket_mark = parent_flags.socket_mark;
@@ -804,6 +805,9 @@ impl ForeignNetworkManagerData {
         let Some(expected_entry) = expected_entry.upgrade() else {
             return;
         };
+        let Ok(_admission) = expected_entry.lock.try_lock() else {
+            return;
+        };
         if self
             .network_peer_maps
             .remove_if(network_name, |_, entry| {
@@ -863,7 +867,11 @@ impl ForeignNetworkManagerData {
         drop(l);
 
         if new_added {
+            defer!(rollback => sync [data = self, name = network_identity.network_name.clone(), weak = Arc::downgrade(&entry)] {
+                data.remove_empty_network_if_current(&name, &weak);
+            });
             entry.prepare(self.global_peer_map.clone()).await;
+            let _ = rollback.defuse();
         }
 
         Some((entry, new_added))
@@ -1004,6 +1012,30 @@ impl ForeignNetworkManager {
             .map(|v| v.my_peer_id)
     }
 
+    fn relay_data_allowed(&self, network_name: &str) -> Result<bool, Error> {
+        let flags = self.parent_context.flags();
+        let allowed =
+            check_network_in_relay_whitelist(&flags.relay_network_whitelist, network_name);
+        if !flags.relay_all_peer_rpc {
+            allowed?;
+            return Ok(true);
+        }
+        Ok(allowed.is_ok())
+    }
+
+    pub fn handshake_context(
+        &self,
+        network_name: &str,
+    ) -> Result<Option<(PeerId, ArcPeerContext)>, Error> {
+        self.relay_data_allowed(network_name)?;
+        Ok(self.data.get_network_entry(network_name).map(|entry| {
+            (
+                entry.my_peer_id,
+                entry.peer_context.clone() as ArcPeerContext,
+            )
+        }))
+    }
+
     pub fn is_existing_credential_pubkey_trusted(
         &self,
         network_name: &str,
@@ -1022,14 +1054,7 @@ impl ForeignNetworkManager {
         let conn_id = peer_conn.get_conn_id();
         tracing::info!(peer_conn = ?conn_info, network = ?peer_network, "add new peer conn in foreign network manager");
 
-        let parent_flags = self.parent_context.flags();
-        let ret = check_network_in_relay_whitelist(
-            &parent_flags.relay_network_whitelist,
-            &peer_network.network_name,
-        );
-        if ret.is_err() && !parent_flags.relay_all_peer_rpc {
-            return ret.map_err(Error::Other);
-        }
+        let relay_data = self.relay_data_allowed(&peer_network.network_name)?;
 
         let peer_digest_empty = Self::network_secret_digest_is_empty(&peer_network);
         let Some((entry, new_added)) = self
@@ -1038,7 +1063,7 @@ impl ForeignNetworkManager {
                 &peer_network,
                 !peer_digest_empty,
                 peer_conn.get_my_peer_id(),
-                ret.is_ok(),
+                relay_data,
                 self.rpc_registrar.clone(),
                 self.parent_context.clone(),
                 self.foreign_context_default_flags.clone(),
@@ -1071,14 +1096,13 @@ impl ForeignNetworkManager {
 
         self.ensure_event_handler_started(&entry);
 
+        let _g = entry.lock.lock().await;
         let same_identity = entry.network == peer_network;
         let peer_identity_type = peer_conn.get_peer_identity_type();
         let credential_peer_trusted = peer_digest_empty
             && Self::credential_pubkey_is_trusted(&entry, &conn_info.noise_remote_static_pubkey);
         let credential_identity_mismatch = credential_peer_trusted
             && Self::should_reject_credential_trust_path(peer_identity_type);
-
-        let _g = entry.lock.lock().await;
 
         if !self
             .data
@@ -1166,6 +1190,8 @@ impl ForeignNetworkManager {
                     Ok(e) => {
                         match &e {
                             PeerContextEvent::PeerRemoved(peer_id) => {
+                                let Some(current) = entry_for_cleanup.upgrade() else { break };
+                                let _admission = current.lock.lock().await;
                                 tracing::info!(?e, "remove peer from foreign network manager");
                                 if let Some(traffic_metrics) = traffic_metrics.upgrade() {
                                     traffic_metrics.remove_peer(*peer_id);
@@ -1323,7 +1349,8 @@ impl ForeignNetworkManager {
                 .peer_manager_header()
                 .map(|hdr| hdr.packet_type)
                 .unwrap_or(0);
-            let msg_len = msg.buf_len() as u64;
+            let msg_len = msg.batch_buf_len() as u64;
+            let packet_count = msg.batch_len() as u64;
             let send_result = entry
                 .peer_map
                 .send_msg(msg, dst_peer_id, NextHopPolicy::LeastHop)
@@ -1331,7 +1358,7 @@ impl ForeignNetworkManager {
             if send_result.is_ok() {
                 entry
                     .traffic_metrics
-                    .record_tx(dst_peer_id, packet_type, msg_len)
+                    .record_tx_batch(dst_peer_id, packet_type, msg_len, packet_count)
                     .await;
             }
             send_result
@@ -1460,8 +1487,9 @@ impl ForeignNetworkPacketRouter {
             counters,
         } = self;
 
-        while let Ok(mut zc_packet) = recv_packet_from_chan(&mut packet_recv).await {
-            let buf_len = zc_packet.buf_len();
+        while let Ok(zc_packet) = recv_packet_from_chan(&mut packet_recv).await {
+            let buf_len = zc_packet.batch_buf_len();
+            let packet_count = zc_packet.batch_len() as u64;
             let Some(hdr) = zc_packet.peer_manager_header() else {
                 tracing::warn!("invalid packet, skip");
                 continue;
@@ -1473,49 +1501,58 @@ impl ForeignNetworkPacketRouter {
             let to_peer_id = hdr.to_peer_id.get();
             let is_local_delivery = to_peer_id == my_node_id;
             let is_locally_originated = from_peer_id == my_node_id;
-            if is_local_delivery && !is_locally_originated {
-                traffic_metrics
-                    .record_rx(from_peer_id, packet_type, buf_len as u64)
-                    .await;
-            }
             if is_local_delivery {
                 if packet_type == PacketType::RelayHandshake as u8
                     || packet_type == PacketType::RelayHandshakeAck as u8
                 {
+                    if !is_locally_originated {
+                        traffic_metrics
+                            .record_rx(from_peer_id, packet_type, buf_len as u64)
+                            .await;
+                    }
                     let _ = relay_peer_map.handle_handshake_packet(zc_packet).await;
                     continue;
                 }
 
-                if relay_peer_map.is_secure_mode_enabled() && hdr.is_encrypted() {
-                    match relay_peer_map.decrypt_if_needed(&mut zc_packet).await {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            tracing::error!("secure session not found");
-                            continue;
-                        }
-                        Err(e) => {
-                            tracing::error!(?e, "secure decrypt failed");
-                            continue;
+                for mut zc_packet in zc_packet.into_batch() {
+                    let buf_len = zc_packet.buf_len();
+                    if !is_locally_originated {
+                        traffic_metrics
+                            .record_rx(from_peer_id, packet_type, buf_len as u64)
+                            .await;
+                    }
+                    let hdr = zc_packet.peer_manager_header().unwrap();
+                    if relay_peer_map.is_secure_mode_enabled() && hdr.is_encrypted() {
+                        match relay_peer_map.decrypt_if_needed(&mut zc_packet).await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                tracing::error!("secure session not found");
+                                continue;
+                            }
+                            Err(e) => {
+                                tracing::error!(?e, "secure decrypt failed");
+                                continue;
+                            }
                         }
                     }
-                }
 
-                if packet_type == PacketType::TaRpc as u8
-                    || packet_type == PacketType::RpcReq as u8
-                    || packet_type == PacketType::RpcResp as u8
-                {
-                    counters.rx_bytes.add(buf_len as u64);
-                    counters.rx_packets.inc();
-                    rpc_sender.send(zc_packet).unwrap();
-                    continue;
+                    if packet_type == PacketType::TaRpc as u8
+                        || packet_type == PacketType::RpcReq as u8
+                        || packet_type == PacketType::RpcResp as u8
+                    {
+                        counters.rx_bytes.add(buf_len as u64);
+                        counters.rx_packets.inc();
+                        rpc_sender.send(zc_packet).unwrap();
+                        continue;
+                    }
+                    tracing::trace!(
+                        ?packet_type,
+                        ?len,
+                        ?from_peer_id,
+                        ?to_peer_id,
+                        "ignore packet in foreign network"
+                    );
                 }
-                tracing::trace!(
-                    ?packet_type,
-                    ?len,
-                    ?from_peer_id,
-                    ?to_peer_id,
-                    "ignore packet in foreign network"
-                );
             } else {
                 if is_relay_data_packet_type(packet_type) {
                     let disable_relay_data = parent_context.disable_relay_data();
@@ -1540,11 +1577,15 @@ impl ForeignNetworkPacketRouter {
                 match traffic_kind(packet_type) {
                     TrafficKind::Data => {
                         counters.forward_data_bytes.add(buf_len as u64);
-                        counters.forward_data_packets.inc();
+                        counters
+                            .forward_data_packets
+                            .add(zc_packet.batch_len() as u64);
                     }
                     TrafficKind::Control => {
                         counters.forward_control_bytes.add(buf_len as u64);
-                        counters.forward_control_packets.inc();
+                        counters
+                            .forward_control_packets
+                            .add(zc_packet.batch_len() as u64);
                     }
                 }
 
@@ -1565,7 +1606,12 @@ impl ForeignNetworkPacketRouter {
                                 );
                             } else if is_locally_originated {
                                 traffic_metrics
-                                    .record_tx(to_peer_id, packet_type, buf_len as u64)
+                                    .record_tx_batch(
+                                        to_peer_id,
+                                        packet_type,
+                                        buf_len as u64,
+                                        packet_count,
+                                    )
                                     .await;
                             }
                         } else if let Err(e) = peer_map.send_msg_directly(zc_packet, peer_id).await
@@ -1576,7 +1622,12 @@ impl ForeignNetworkPacketRouter {
                             );
                         } else if is_locally_originated {
                             traffic_metrics
-                                .record_tx(to_peer_id, packet_type, buf_len as u64)
+                                .record_tx_batch(
+                                    to_peer_id,
+                                    packet_type,
+                                    buf_len as u64,
+                                    packet_count,
+                                )
                                 .await;
                         }
                     }
@@ -1596,7 +1647,12 @@ impl ForeignNetworkPacketRouter {
                             tracing::error!("send packet to peer with pm failed: {:?}", e);
                         } else if is_locally_originated {
                             traffic_metrics
-                                .record_tx(to_peer_id, packet_type, buf_len as u64)
+                                .record_tx_batch(
+                                    to_peer_id,
+                                    packet_type,
+                                    buf_len as u64,
+                                    packet_count,
+                                )
                                 .await;
                         }
                     }
@@ -1995,6 +2051,13 @@ mod tests {
         assert_eq!(foreign.flags().relay_network_whitelist, "baseline");
         assert!(foreign.feature_flags().is_public_server);
         assert!(foreign.feature_flags().avoid_relay_data);
+        assert!(foreign.feature_flags().disable_relay_data);
+        let allowed = build_foreign_peer_context(&network, &parent, true, Flags::default());
+        assert!(!allowed.feature_flags().disable_relay_data);
+        parent_snapshot.flags.disable_relay_data = true;
+        parent_config.update_peer(Arc::new(parent_snapshot.clone()));
+        assert!(allowed.feature_flags().disable_relay_data);
+        parent_snapshot.flags.disable_relay_data = false;
         assert!(!foreign.feature_flags().kcp_input);
         assert!(!foreign.feature_flags().no_relay_kcp);
         assert!(!foreign.feature_flags().support_conn_list_sync);

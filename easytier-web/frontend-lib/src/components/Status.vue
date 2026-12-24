@@ -5,7 +5,7 @@ import type { RemoteClient } from '../modules/api'
 import { useI18n } from 'vue-i18n';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { ipv4InetToString, ipv4ToString, ipv6ToString } from '../modules/utils';
-import { currentBandwidth, estimatedBandwidth, latencyMs, lossRate, numericValue, peerConns, tunnelProtocols, udpNatTypeName } from '../modules/statusDisplay';
+import { currentBandwidth, estimatedBandwidth, latencyMs, lossRate, numericValue, peerConns, trafficCounters, trafficRate, tunnelProtocols, udpNatTypeName, type TrafficCounters } from '../modules/statusDisplay';
 import { Badge, DataTable, Column, Tag, Chip, Button, Dialog, Timeline, Divider, Card, } from 'primevue';
 import NetworkChart from './NetworkChart.vue';
 import VpnPortalDialog from './VpnPortalDialog.vue';
@@ -18,6 +18,11 @@ const props = defineProps<{
 
 const { t } = useI18n()
 
+const routes = computed(() => props.curNetworkInst?.detail?.peer_route_pairs ?? [])
+const overlays = computed(() => new Map(routes.value
+  .filter(pair => pair.route?.feature_flag?.overlay_owner_peer_id != null)
+  .map(pair => [pair.route.peer_id, pair.route.feature_flag!.overlay_owner_peer_id!])))
+
 const peerRouteInfos = computed(() => {
   if (props.curNetworkInst) {
     const my_node_info = props.curNetworkInst.detail?.my_node_info
@@ -28,7 +33,7 @@ const peerRouteInfos = computed(() => {
         version: my_node_info?.version,
         stun_info: my_node_info?.stun_info
       },
-    }, ...(props.curNetworkInst.detail?.peer_route_pairs || [])]
+    }, ...routes.value.filter(pair => !overlays.value.has(pair.route?.peer_id))]
   }
 
   return []
@@ -37,6 +42,8 @@ const peerRouteInfos = computed(() => {
 function routeCost(info: any) {
   if (info.route) {
     const cost = info.route.cost
+    if (overlays.value.has(info.route.next_hop_peer_id))
+      return `${t('status.overlay')} (${cost})`
     return cost ? cost === 1 ? 'p2p' : `relay(${cost})` : t('status.local')
   }
 
@@ -229,27 +236,6 @@ const myNodeInfoChips = computed(() => {
   return chips
 })
 
-function globalSumCommon(field: string) {
-  let sum = 0
-  if (!peerRouteInfos.value)
-    return sum
-
-  for (const info of peerRouteInfos.value) {
-    const tx = statsCommon(info, field)
-    if (tx)
-      sum += tx
-  }
-  return sum
-}
-
-function txGlobalSum() {
-  return globalSumCommon('stats.tx_bytes')
-}
-
-function rxGlobalSum() {
-  return globalSumCommon('stats.rx_bytes')
-}
-
 function natType(info: PeerRoutePair): string {
   return udpNatTypeName(info.route?.stun_info)
 }
@@ -272,24 +258,28 @@ const peerCount = computed(() => {
 // calculate tx/rx rate every 2 seconds
 let rateIntervalId = 0
 const rateInterval = 2000
-let prevTxSum = 0
-let prevRxSum = 0
+let prevCounters: TrafficCounters | undefined
+let prevSampleAt = 0
 const txRate = ref('0')
 const rxRate = ref('0')
 
 // 控制节点详细信息chips的显示/隐藏
 const showNodeDetails = ref(false)
 
-onMounted(() => {
-  rateIntervalId = window.setInterval(() => {
-    const curTxSum = txGlobalSum()
-    txRate.value = humanFileSize((curTxSum - prevTxSum) / (rateInterval / 1000))
-    prevTxSum = curTxSum
+function sampleRate() {
+  const counters = trafficCounters(props.curNetworkInst?.detail?.peer_route_pairs ?? [])
+  const now = Date.now()
+  // the first sample only sets the baseline; timers can fire late, so use the real elapsed time
+  const rate = prevCounters ? trafficRate(prevCounters, counters, (now - prevSampleAt) / 1000) : { tx: 0, rx: 0 }
+  txRate.value = humanFileSize(rate.tx)
+  rxRate.value = humanFileSize(rate.rx)
+  prevCounters = counters
+  prevSampleAt = now
+}
 
-    const curRxSum = rxGlobalSum()
-    rxRate.value = humanFileSize((curRxSum - prevRxSum) / (rateInterval / 1000))
-    prevRxSum = curRxSum
-  }, rateInterval)
+onMounted(() => {
+  sampleRate()
+  rateIntervalId = window.setInterval(sampleRate, rateInterval)
 })
 
 onUnmounted(() => {
@@ -307,6 +297,7 @@ const vpnPortalEnabled = computed(() => props.curNetworkInst?.running
 
 watch(() => props.curNetworkInst?.instance_id, async (instanceId, _, onCleanup) => {
   let active = true
+  prevCounters = undefined
   vpnPortalVisible.value = false
   networkConfig.value = undefined
   if (!instanceId) return
@@ -471,6 +462,14 @@ function showEventLogs() {
               </template>
             </Column>
           </DataTable>
+          <details v-if="overlays.size" class="mt-3 text-sm">
+            <summary class="cursor-pointer">{{ t('status.overlay_peers') }} ({{ overlays.size }})</summary>
+            <ul class="mt-2 space-y-1">
+              <li v-for="[peerId, owner] in overlays" :key="peerId">
+                Peer ID {{ peerId }} · {{ t('status.overlay_owner') }} {{ owner }}
+              </li>
+            </ul>
+          </details>
         </template>
       </Card>
     </template>

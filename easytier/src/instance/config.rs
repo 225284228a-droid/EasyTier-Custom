@@ -46,7 +46,13 @@ pub(crate) fn runtime_core_host_config() -> CoreInstanceHostConfig {
             target_env = "ohos"
         ))),
         gateway_enabled: cfg!(feature = "socks5"),
-        proxy_enabled: cfg!(any(feature = "kcp", feature = "quic")),
+        proxy_enabled: cfg!(any(
+            feature = "kcp",
+            feature = "quic",
+            feature = "smoltcp",
+            feature = "icmp-proxy",
+            feature = "magic-dns"
+        )),
         vpn_portal_enabled: cfg!(feature = "wireguard"),
         magic_dns_enabled: cfg!(feature = "magic-dns"),
         kcp_enabled: cfg!(feature = "kcp"),
@@ -218,5 +224,18 @@ mod tests {
             events.recv().await.unwrap(),
             GlobalCtxEvent::CredentialChanged
         ));
+    }
+
+    #[test]
+    fn runtime_host_config_enables_proxy_when_any_proxy_feature_is_compiled() {
+        let cfg = runtime_core_host_config();
+        let expected = cfg!(any(
+            feature = "kcp",
+            feature = "quic",
+            feature = "smoltcp",
+            feature = "icmp-proxy",
+            feature = "magic-dns"
+        ));
+        assert_eq!(cfg.proxy_enabled, expected);
     }
 }

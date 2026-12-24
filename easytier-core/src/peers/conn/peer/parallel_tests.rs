@@ -595,8 +595,8 @@ fn flow_packet(port: u16, tag: &[u8]) -> ZCPacket {
     bytes[28..].copy_from_slice(tag);
     let mut packet = ZCPacket::new_with_payload(&bytes);
     packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
-    packet.flow_key = crate::packet::flow::parse_flow_key(&packet);
-    assert!(packet.flow_key.is_some());
+    packet.flow_hash = crate::packet::flow::parse_flow_hash(&packet);
+    assert!(packet.flow_hash.is_some());
     packet
 }
 
@@ -729,7 +729,7 @@ fn numbered_flow_packet(from: PeerId, to: PeerId, port: u16, seq: u32, len: usiz
     bytes[28..32].copy_from_slice(&seq.to_be_bytes());
     let mut packet = ZCPacket::new_with_payload(&bytes);
     packet.fill_peer_manager_hdr(from, to, PacketType::Data as u8);
-    packet.flow_key = crate::packet::flow::parse_flow_key(&packet);
+    packet.flow_hash = crate::packet::flow::parse_flow_hash(&packet);
     packet
 }
 
