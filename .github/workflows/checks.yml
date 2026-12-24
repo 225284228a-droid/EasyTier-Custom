@@ -18,6 +18,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The direct-connect scheduling tests need a larger thread stack in debug
+  # builds; apply to all check and network test jobs so the full archive can
+  # run without SIGABRT stack overflows.
+  RUST_MIN_STACK: "16777216"
 
 defaults:
   run:

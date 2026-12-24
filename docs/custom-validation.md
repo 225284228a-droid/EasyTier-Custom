@@ -25,6 +25,7 @@
 - GUI 源码：移除 `easytier-gui/src-tauri/src/lib.rs` 在 `import_derp_map` 之后多出的一个 `}`（`cargo fmt --all` 解析时检出）；`cargo fmt --all -- --check` 现已通过。
 - CI 首轮修复：修正 clippy 的未使用 import/mut、`dead_code` 与 `never_loop`；`easytier-gui` 的 Linux 清理改为适配 `WEB_CLIENT: RwLock<Vec<WebClient>>`；OHOS 两个 `run_web_client` 调用补入 `Arc<InstanceStateStore>`；移除 web compiler 未使用的 `mut`。
 - CI 二轮/三轮修复：port-forward 校验支持带方括号与 scope id 的 IPv6（如 `[fe80::1%2]:8003`，同时兼容裸地址），保持上游 scope 语义；compiler 测试按真实 UUID（`DEVICE_A`/`DEVICE_B`）查找永久/临时成员，而不是主机名 `"device-a"`/`"device-b"`。
+- CI Network tests 首轮：`Network tests (easytier)` 运行 2316 项，2302 passed、14 failed；14 项全部是 `connectivity::direct` 的 scheduling 测试在 debug 构建下以 SIGABRT（线程栈溢出）退出，不是断言或功能失败。已在 `.github/workflows/checks.yml` 顶层 env 设置 `RUST_MIN_STACK=16777216` 后重跑；`three_node` 已通过，`subnet_proxy_three_node_test` 仍在运行。
 - 自定义并行发送在官方有界队列与队列延迟过期下的适配：并行池/并行成员发送等待容量而非立即 `BufferFull`，并为这些连接关闭队列延迟过期；普通/官方连接及 gateway/VPN portal 仍保持上游背压与过期策略。
 
 ### 未在本轮验证/仍需注意
