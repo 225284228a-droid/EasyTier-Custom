@@ -256,6 +256,63 @@ mod native_http3 {
         }
     }
 
+    /// A count-only readiness check can return while one manual path is still
+    /// missing and the other path has already expanded temporary members.
+    /// Wait for the actual two-path composition before asserting it.
+    async fn wait_manual_paths_ready(
+        instance: &NativeCoreInstance,
+        peer_id: PeerId,
+        target: usize,
+    ) -> easytier_core::peers::peer_manager::PeerSnapshot {
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(peer) = instance
+                    .peer_snapshots()
+                    .await
+                    .into_iter()
+                    .find(|peer| peer.peer_id == peer_id)
+                    && peer.parallel_connections.target as usize == target
+                    && peer.parallel_connections.active_conn_ids.len() == target
+                {
+                    let paths = peer
+                        .conns
+                        .iter()
+                        .filter(|conn| {
+                            peer.parallel_connections
+                                .active_conn_ids
+                                .contains(&conn.conn_id)
+                        })
+                        .filter(|conn| {
+                            !conn
+                                .features
+                                .iter()
+                                .any(|feature| feature.starts_with("p2p-pool-v1:"))
+                        })
+                        .filter_map(|conn| {
+                            conn.tunnel
+                                .as_ref()?
+                                .remote_addr
+                                .as_ref()
+                                .map(|addr| addr.url.clone())
+                        })
+                        .collect::<std::collections::BTreeSet<_>>();
+                    if paths.len() == 2 {
+                        return peer;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        match result {
+            Ok(peer) => peer,
+            Err(_) => panic!(
+                "manual parallel pool did not converge to two paths for peer {peer_id}: {:#?}",
+                instance.peer_snapshots().await
+            ),
+        }
+    }
+
     #[rstest::rstest]
     #[tokio::test(flavor = "multi_thread")]
     async fn relayed_single_flow_uses_physical_next_hop_pools(
@@ -717,9 +774,20 @@ mod native_http3 {
                     .filter(|conn| is_member(conn))
                     .map(remote_url)
                     .collect::<Vec<_>>();
+                // `active_conn_ids` is ordered by the pool plan: the anchor
+                // path leads. `peer.conns` comes from a DashMap and must not
+                // decide which path is the anchor.
+                let anchor_url = peer
+                    .parallel_connections
+                    .active_conn_ids
+                    .first()
+                    .and_then(|id| peer.conns.iter().find(|conn| &conn.conn_id == id))
+                    .and_then(|conn| conn.tunnel.as_ref()?.remote_addr.as_ref())
+                    .map(|addr| addr.url.clone())
+                    .unwrap();
                 assert_eq!(expanded.len(), target - 2, "{peer:#?}");
                 assert!(
-                    expanded.windows(2).all(|pair| pair[0] == pair[1]),
+                    expanded.iter().all(|url| url == &anchor_url),
                     "members dial the anchor's URL only: {peer:#?}"
                 );
                 active
@@ -729,7 +797,7 @@ mod native_http3 {
                     .conn_id
                     .clone()
             };
-            wait_parallel_members(&client, server.peer_id(), target).await;
+            wait_manual_paths_ready(&client, server.peer_id(), target).await;
             wait_parallel_members(&server, client.peer_id(), target).await;
             let observations = Mutex::new(WireObservations::default());
             transfer_burst(
@@ -740,7 +808,7 @@ mod native_http3 {
                 &observations,
             )
             .await;
-            let peer = wait_parallel_members(&client, server.peer_id(), target).await;
+            let peer = wait_manual_paths_ready(&client, server.peer_id(), target).await;
             for conn in &peer.conns {
                 if peer
                     .parallel_connections
@@ -761,7 +829,7 @@ mod native_http3 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let rejoined = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
-                    let peer = wait_parallel_members(&client, server.peer_id(), target).await;
+                    let peer = wait_manual_paths_ready(&client, server.peer_id(), target).await;
                     if !peer.parallel_connections.active_conn_ids.contains(&path) {
                         return peer;
                     }

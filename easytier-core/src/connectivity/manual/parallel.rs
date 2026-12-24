@@ -60,12 +60,9 @@ pub(super) fn schedule<H>(
         } else {
             manager.get_foreign_network_client().get_peer_map()
         };
-        // Only the surviving anchor's original client dials. Other manual
-        // URLs remain available for the existing failover policy.
-        if map.parallel_manual_url(peer_id).as_ref() != Some(&url) {
-            continue;
-        }
-        while let Some(reservation) = map.reserve_parallel_slot(peer_id) {
+        // Only the anchor URL may expand the pool; URL verification and slot
+        // reservation come from the same pool snapshot.
+        while let Some(reservation) = map.reserve_parallel_slot_for_manual_url(peer_id, &url) {
             let task_data = data.clone();
             let task_url = url.clone();
             tasks.spawn(async move {

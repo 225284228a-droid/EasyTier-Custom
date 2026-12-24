@@ -478,9 +478,10 @@ impl PeerMap {
             .map(|p| p.parallel_connection_status())
     }
 
-    pub(crate) fn reserve_parallel_slot(
+    pub(crate) fn reserve_parallel_slot_for_manual_url(
         &self,
         peer_id: PeerId,
+        expected_url: &url::Url,
     ) -> Option<super::parallel::ParallelDialReservation> {
         let permit = match self.context.parallel_dial_semaphore() {
             Some(budget) => Some(budget.try_acquire_owned().ok()?),
@@ -488,14 +489,9 @@ impl PeerMap {
         };
         Some(
             self.get_peer_by_id(peer_id)?
-                .reserve_parallel_slot()?
+                .reserve_parallel_slot_for_manual_url(expected_url)?
                 .with_node_permit(permit),
         )
-    }
-
-    pub(crate) fn parallel_manual_url(&self, peer_id: PeerId) -> Option<url::Url> {
-        self.get_peer_by_id(peer_id)
-            .and_then(|p| p.parallel_manual_url())
     }
 
     pub(crate) fn reserve_parallel_slot_for_protocol(

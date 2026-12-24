@@ -20,6 +20,7 @@ use super::super::{
     parallel,
     peer_conn::{PeerConn, PeerConnId},
 };
+use super::pool::{PoolPlan, plan_pool};
 use super::{ArcPeerConn, ConnMap, Peer};
 use crate::{
     config::{PeerId, p2p_protocol_rank},
@@ -223,7 +224,9 @@ pub(super) fn compute_send_plan(
     receiver: &parallel::ParallelReceiver,
     anchor: &AnchorView,
 ) -> SendPlan {
-    let (target, members) = parallel_members(conns, flags, anchor);
+    let plan = plan_pool(conns, flags, anchor);
+    let target = plan.target;
+    let members = plan.members;
     let first_info = members.first().map(|conn| conn.get_conn_info());
     let capable = first_info.as_ref().is_some_and(|info| {
         parallel::remote_offer(&info.features).is_some()
@@ -279,102 +282,6 @@ pub(super) fn compute_send_plan(
         stripe,
         my_peer_id: first_info.map_or(0, |info| info.my_peer_id),
     }
-}
-
-pub(super) fn parallel_members(
-    conns: &ConnMap,
-    flags: &Flags,
-    anchor: &AnchorView,
-) -> (u32, Vec<ArcPeerConn>) {
-    let Some(preferred) = select_preferred_conn(conns, flags, anchor) else {
-        return (1, Vec::new());
-    };
-    let target = preferred.parallel_target();
-    let preferred_info = preferred.get_conn_info();
-    let Some(tunnel) = preferred_info.tunnel.as_ref() else {
-        return (1, Vec::new());
-    };
-    let protocol = tunnel
-        .tunnel_type
-        .rsplit('-')
-        .next()
-        .unwrap_or(&tunnel.tunnel_type);
-    let mut members: Vec<_> = conns
-        .iter()
-        .filter_map(|entry| {
-            let conn = entry.value();
-            if conn.is_closed()
-                || conn.get_stats().latency_us == 0
-                || conn.parallel_target() != target
-            {
-                return None;
-            }
-            let info = conn.get_conn_info();
-            let info_tunnel = info.tunnel?;
-            if info_tunnel.tunnel_type.rsplit('-').next() != Some(protocol) {
-                return None;
-            }
-            // A manual pool holds every manual path of its protocol and the
-            // members dialed into it. Both ends see the same connections, so
-            // no address is compared.
-            if preferred.is_manual()
-                && conn.get_conn_id() != preferred.get_conn_id()
-                && !(conn.is_manual()
-                    && (anchor.in_pool(conn)
-                        || (conn.parallel_member().is_none()
-                            && preferred.parallel_allowed()
-                            && conn.parallel_allowed())))
-            {
-                return None;
-            }
-            Some(conn.clone())
-        })
-        .collect();
-    members.sort_by_key(|c| c.cleanup_policy().shared_connection_key());
-    if preferred.is_manual() {
-        return manual_pool(&preferred, target, members);
-    }
-    if target > 1 {
-        let mut slots = std::collections::BTreeSet::new();
-        members.retain(|c| slots.insert(c.parallel_member().map_or(0, |m| m.slot)));
-    }
-    members.truncate(target as usize);
-    (target, members)
-}
-
-/// Every manual path stays in the pool, up to the connection limit, and
-/// members dialed into the anchor's pool fill it up to the negotiated target.
-/// With two paths the pool stripes even when the negotiated target is one.
-/// `candidates` are sorted by shared connection key.
-fn manual_pool(
-    preferred: &ArcPeerConn,
-    target: u32,
-    candidates: Vec<ArcPeerConn>,
-) -> (u32, Vec<ArcPeerConn>) {
-    let lead = preferred.get_conn_id();
-    let (mut paths, mut slots): (Vec<_>, Vec<_>) = candidates
-        .into_iter()
-        .partition(|conn| conn.parallel_member().is_none());
-    // The selected connection always stays and leads: it is the anchor, or a
-    // member of its pool once the anchor's own connection is gone. Stable
-    // sorts keep the shared key order otherwise, so both ends agree.
-    paths.sort_by_key(|conn| conn.get_conn_id() != lead);
-    paths.truncate((preferred.parallel_connection_limit() as usize).max(1));
-    let size = (target as usize).max(paths.len());
-    // The lowest slots are kept; one connection per slot.
-    slots.sort_by_key(|conn| {
-        (
-            conn.get_conn_id() != lead,
-            conn.parallel_member().map_or(0, |m| m.slot),
-        )
-    });
-    let mut taken = std::collections::BTreeSet::new();
-    slots.retain(|conn| taken.insert(conn.parallel_member().map_or(0, |m| m.slot)));
-    slots.truncate(size - paths.len());
-    let mut members = paths;
-    members.extend(slots);
-    members.sort_by_key(|conn| conn.get_conn_id() != lead);
-    (size as u32, members)
 }
 
 /// The end with the smaller peer ID chooses the anchor; the other follows the
@@ -711,7 +618,9 @@ pub(super) async fn reconcile_peer_connections(
     let retirable = |conn: &PeerConn| !conn.is_manual() || anchor.in_pool(conn) || anchor.settled;
     // A negotiated pool retains its members. Retire the previous protocol only
     // once the selected pool has passed ping on every required member.
-    let (target, members) = parallel_members(conns, flags, anchor);
+    let plan = plan_pool(conns, flags, anchor);
+    let target = plan.target;
+    let members = plan.members;
     if target > 1 {
         if members.len() < target as usize {
             return;
@@ -963,7 +872,9 @@ impl Peer {
         &self,
     ) -> crate::proto::common::ParallelConnectionStatus {
         let anchor = self.anchor_view();
-        let (target, members) = parallel_members(&self.conns, &self.context.flags(), &anchor);
+        let plan = plan_pool(&self.conns, &self.context.flags(), &anchor);
+        let target = plan.target;
+        let members = plan.members;
         let selected = select_preferred_conn(&self.conns, &self.context.flags(), &anchor);
         crate::proto::common::ParallelConnectionStatus {
             target,
@@ -1002,6 +913,7 @@ impl Peer {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn reserve_parallel_slot(&self) -> Option<parallel::ParallelDialReservation> {
         self.reserve_parallel_slot_for_protocol(None)
     }
@@ -1011,15 +923,45 @@ impl Peer {
         requested: Option<&str>,
     ) -> Option<parallel::ParallelDialReservation> {
         let anchor = self.anchor_view();
+        let plan = plan_pool(&self.conns, &self.context.flags(), &anchor);
+        self.reserve_parallel_slot_from_plan(&plan, &anchor, requested)
+    }
+
+    /// Reserve a member slot only if the anchor URL is still `expected_url`.
+    /// URL choice and slot reservation therefore come from one pool snapshot,
+    /// instead of racing a separate `parallel_manual_url` lookup.
+    pub(crate) fn reserve_parallel_slot_for_manual_url(
+        &self,
+        expected_url: &url::Url,
+    ) -> Option<parallel::ParallelDialReservation> {
+        let anchor = self.anchor_view();
+        let plan = plan_pool(&self.conns, &self.context.flags(), &anchor);
+        let lead = plan.lead.as_ref()?;
+        let info = lead.get_conn_info();
+        let tunnel = info.tunnel.as_ref()?;
+        let url: url::Url = tunnel.remote_addr.clone()?.into();
+        if !lead.is_manual() || !info.is_client || &url != expected_url {
+            return None;
+        }
+        self.reserve_parallel_slot_from_plan(&plan, &anchor, None)
+    }
+
+    fn reserve_parallel_slot_from_plan(
+        &self,
+        plan: &PoolPlan,
+        anchor: &AnchorView,
+        requested: Option<&str>,
+    ) -> Option<parallel::ParallelDialReservation> {
         // The remote admits members of the pool it agreed on only; a manual
         // path expands once the deciding end has made it the anchor.
         let (pool_id, epoch) = anchor.key.filter(|_| anchor.agreed)?;
-        let (target, members) = parallel_members(&self.conns, &self.context.flags(), &anchor);
+        let target = plan.target;
+        let members = &plan.members;
         if target <= 1 {
             return None;
         }
-        let selected = select_preferred_conn(&self.conns, &self.context.flags(), &anchor)?;
-        if selected.is_manual() && !anchor.in_pool(&selected) {
+        let selected = plan.lead.as_ref()?;
+        if selected.is_manual() && !anchor.in_pool(selected) {
             return None;
         }
         // Slots number the members dialed into the pool, up to the
@@ -1097,16 +1039,6 @@ impl Peer {
             .reserve(pool_id, epoch, slot_range, &occupied)
     }
 
-    pub(crate) fn parallel_manual_url(&self) -> Option<url::Url> {
-        let selected =
-            select_preferred_conn(&self.conns, &self.context.flags(), &self.anchor_view())?;
-        let info = selected.get_conn_info();
-        if !selected.is_manual() || !info.is_client {
-            return None;
-        }
-        info.tunnel?.remote_addr.map(Into::into)
-    }
-
     pub(crate) fn parallel_default_protocol(&self) -> Option<String> {
         let selected =
             select_preferred_conn(&self.conns, &self.context.flags(), &self.anchor_view())?;
@@ -1146,7 +1078,9 @@ impl Peer {
         }) {
             return true;
         }
-        let (target, members) = parallel_members(&self.conns, &flags, &anchor);
+        let plan = plan_pool(&self.conns, &flags, &anchor);
+        let target = plan.target;
+        let members = plan.members;
         if target > 1 {
             if let Some(selected) = select_preferred_conn(&self.conns, &flags, &anchor) {
                 if selected.is_manual() {

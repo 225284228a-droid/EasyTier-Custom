@@ -38,6 +38,7 @@ use crate::proto::common::Flags;
 #[cfg(test)]
 use std::time::Duration;
 
+mod pool;
 mod scheduling;
 
 use scheduling::{
@@ -668,7 +669,9 @@ impl Peer {
     pub(crate) fn manual_url_redundant(&self, scheme: &str) -> bool {
         let flags = self.context.flags();
         let anchor = self.anchor_view();
-        let (target, members) = scheduling::parallel_members(&self.conns, &flags, &anchor);
+        let plan = pool::plan_pool(&self.conns, &flags, &anchor);
+        let target = plan.target;
+        let members = plan.members;
         if let Some(lead) = members
             .first()
             .filter(|lead| lead.is_manual() && lead.parallel_allowed())
