@@ -919,11 +919,6 @@ impl Peer {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn reserve_parallel_slot(&self) -> Option<parallel::ParallelDialReservation> {
-        self.reserve_parallel_slot_for_protocol(None)
-    }
-
     pub(crate) fn reserve_parallel_slot_for_protocol(
         &self,
         requested: Option<&str>,

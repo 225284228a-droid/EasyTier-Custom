@@ -96,45 +96,47 @@ async fn add_connection(
     add_connection_sized(a, b, context, remote_context, token, cap, 64).await
 }
 
-/// A ring drops what does not fit, as a UDP socket would; a ring that never
-/// fills stands in for a stream transport, which waits instead.
-async fn add_connection_sized(
+fn conn_pair(
+    context: ArcPeerContext,
+    remote_context: ArcPeerContext,
+    first: Box<dyn Tunnel>,
+    second: Box<dyn Tunnel>,
+) -> (PeerConn, PeerConn) {
+    let local = PeerConn::new_with_peer_id_hint_and_origin(
+        1,
+        context,
+        first,
+        Some(2),
+        Arc::new(PeerSessionStore::new()),
+        PeerConnectionOrigin::Direct,
+    );
+    let remote = PeerConn::new_with_peer_id_hint_and_origin(
+        2,
+        remote_context,
+        second,
+        Some(1),
+        Arc::new(PeerSessionStore::new()),
+        PeerConnectionOrigin::Listener,
+    );
+    (local, remote)
+}
+
+/// Completes one handshake, admits the pair and waits until both ends have a
+/// verified latency. `make` builds the two PeerConns inside the member scope
+/// so `DIAL_MEMBER` is visible to `PeerConn::new`.
+async fn add_connection_with<F>(
     a: &Peer,
     b: &Peer,
     context: ArcPeerContext,
     remote_context: ArcPeerContext,
     token: Option<ParallelMemberToken>,
-    cap: Duration,
-    ring: usize,
-) -> (PeerConnId, PeerConnId) {
+    make: F,
+) -> (PeerConnId, PeerConnId)
+where
+    F: FnOnce(ArcPeerContext, ArcPeerContext) -> (PeerConn, PeerConn),
+{
     let work = async {
-        let (first, second) = create_ring_socket_pair(ring);
-        let info = Some(TunnelInfo {
-            tunnel_type: "tcp".into(),
-            ..Default::default()
-        });
-        let mut local = PeerConn::new_with_peer_id_hint_and_origin(
-            1,
-            context,
-            Box::new(CappedTunnel {
-                inner: RingTunnel::new(first, info.clone()),
-                interval: cap,
-            }),
-            Some(2),
-            Arc::new(PeerSessionStore::new()),
-            PeerConnectionOrigin::Direct,
-        );
-        let mut remote = PeerConn::new_with_peer_id_hint_and_origin(
-            2,
-            remote_context,
-            Box::new(CappedTunnel {
-                inner: RingTunnel::new(second, info),
-                interval: cap,
-            }),
-            Some(1),
-            Arc::new(PeerSessionStore::new()),
-            PeerConnectionOrigin::Listener,
-        );
+        let (mut local, mut remote) = make(context, remote_context);
         let (left, right) = tokio::join!(
             local.do_handshake_as_client(),
             remote.do_handshake_as_server_ext(|_, _| Ok(()))
@@ -161,12 +163,52 @@ async fn add_connection_sized(
     super::super::parallel::scope_optional(token, work).await
 }
 
+/// A ring drops what does not fit, as a UDP socket would; a ring that never
+/// fills stands in for a stream transport, which waits instead.
+async fn add_connection_sized(
+    a: &Peer,
+    b: &Peer,
+    context: ArcPeerContext,
+    remote_context: ArcPeerContext,
+    token: Option<ParallelMemberToken>,
+    cap: Duration,
+    ring: usize,
+) -> (PeerConnId, PeerConnId) {
+    add_connection_with(
+        a,
+        b,
+        context,
+        remote_context,
+        token,
+        move |context, remote_context| {
+            let (first, second) = create_ring_socket_pair(ring);
+            let info = Some(TunnelInfo {
+                tunnel_type: "tcp".into(),
+                ..Default::default()
+            });
+            conn_pair(
+                context,
+                remote_context,
+                Box::new(CappedTunnel {
+                    inner: RingTunnel::new(first, info.clone()),
+                    interval: cap,
+                }),
+                Box::new(CappedTunnel {
+                    inner: RingTunnel::new(second, info),
+                    interval: cap,
+                }),
+            )
+        },
+    )
+    .await
+}
+
 /// Reserves the next slot once both ends have agreed on the pool anchor,
 /// which takes a maintenance round or two after the first connection.
 async fn reserve_slot(peer: &Peer) -> super::super::parallel::ParallelDialReservation {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(reservation) = peer.reserve_parallel_slot() {
+            if let Some(reservation) = peer.reserve_parallel_slot_for_protocol(None) {
                 return reservation;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -615,42 +657,32 @@ async fn a_stalled_packet_holds_back_only_its_own_flow_across_the_pool() {
             None
         };
         let token = reservation.as_ref().map(|r| r.token());
-        let work = async {
-            let (first, second) = create_ring_socket_pair(64);
-            let info = Some(TunnelInfo {
-                tunnel_type: "http3".into(),
-                ..Default::default()
-            });
-            let mut local = PeerConn::new_with_peer_id_hint_and_origin(
-                1,
-                context.clone(),
-                Box::new(RingTunnel::new(first, info.clone())),
-                Some(2),
-                Arc::new(PeerSessionStore::new()),
-                PeerConnectionOrigin::Direct,
-            );
-            let mut remote = PeerConn::new_with_peer_id_hint_and_origin(
-                2,
-                context.clone(),
-                Box::new(HoldingTunnel {
-                    inner: RingTunnel::new(second, info),
-                    marker: b"HOLD",
-                    release: released.clone(),
-                }),
-                Some(1),
-                Arc::new(PeerSessionStore::new()),
-                PeerConnectionOrigin::Listener,
-            );
-            let (l, r) = tokio::join!(
-                local.do_handshake_as_client(),
-                remote.do_handshake_as_server_ext(|_, _| Ok(()))
-            );
-            l.unwrap();
-            r.unwrap();
-            left.add_peer_conn(local).await.unwrap();
-            right.add_peer_conn(remote).await.unwrap();
-        };
-        super::super::parallel::scope_optional(token, work).await;
+        let released = released.clone();
+        add_connection_with(
+            &left,
+            &right,
+            context.clone(),
+            context.clone(),
+            token,
+            move |context, remote_context| {
+                let (first, second) = create_ring_socket_pair(64);
+                let info = Some(TunnelInfo {
+                    tunnel_type: "http3".into(),
+                    ..Default::default()
+                });
+                conn_pair(
+                    context,
+                    remote_context,
+                    Box::new(RingTunnel::new(first, info.clone())),
+                    Box::new(HoldingTunnel {
+                        inner: RingTunnel::new(second, info),
+                        marker: b"HOLD",
+                        release: released,
+                    }),
+                )
+            },
+        )
+        .await;
     }
     tokio::time::timeout(Duration::from_secs(5), async {
         while left.send_plan().members.len() < 4 || !left.send_plan().stripe {
@@ -741,54 +773,22 @@ async fn add_connection_bounded(
     token: Option<ParallelMemberToken>,
     cap: usize,
 ) -> (PeerConnId, PeerConnId) {
-    let work = async {
-        let (first, second) = bounded_tunnel_pair(
-            cap,
-            Some(TunnelInfo {
+    add_connection_with(
+        a,
+        b,
+        context,
+        remote_context,
+        token,
+        move |context, remote_context| {
+            let info = Some(TunnelInfo {
                 tunnel_type: "tcp".into(),
                 ..Default::default()
-            }),
-        );
-        let mut local = PeerConn::new_with_peer_id_hint_and_origin(
-            1,
-            context,
-            Box::new(first),
-            Some(2),
-            Arc::new(PeerSessionStore::new()),
-            PeerConnectionOrigin::Direct,
-        );
-        let mut remote = PeerConn::new_with_peer_id_hint_and_origin(
-            2,
-            remote_context,
-            Box::new(second),
-            Some(1),
-            Arc::new(PeerSessionStore::new()),
-            PeerConnectionOrigin::Listener,
-        );
-        let (left, right) = tokio::join!(
-            local.do_handshake_as_client(),
-            remote.do_handshake_as_server_ext(|_, _| Ok(()))
-        );
-        left.unwrap();
-        right.unwrap();
-        let ids = (local.get_conn_id(), remote.get_conn_id());
-        a.add_peer_conn(local).await.unwrap();
-        b.add_peer_conn(remote).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if a.conns.get(&ids.0).unwrap().get_stats().latency_us > 0
-                    && b.conns.get(&ids.1).unwrap().get_stats().latency_us > 0
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
-        ids
-    };
-    super::super::parallel::scope_optional(token, work).await
+            });
+            let (first, second) = bounded_tunnel_pair(cap, info);
+            conn_pair(context, remote_context, Box::new(first), Box::new(second))
+        },
+    )
+    .await
 }
 
 /// Every flow arrives complete and in order while several flows stream both
