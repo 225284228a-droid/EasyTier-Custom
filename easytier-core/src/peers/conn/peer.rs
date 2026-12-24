@@ -42,8 +42,8 @@ mod pool;
 mod scheduling;
 
 use scheduling::{
-    AnchorView, ParallelSendState, PeerConnCloseEvent, SendPlanCache, reconcile_parallel_anchor,
-    reconcile_peer_connections, select_preferred_conn,
+    AnchorState, AnchorView, ParallelSendState, PeerConnCloseEvent, SendPlanCache,
+    reconcile_parallel_anchor, reconcile_peer_connections, select_preferred_conn,
 };
 #[cfg(test)]
 use scheduling::{LaneModel, conn_latency_sort_key, preferred_conn_sort_key};
@@ -98,6 +98,7 @@ pub struct Peer {
     #[allow(dead_code)]
     conn_maintenance_task: AbortOnDropHandle<()>,
     parallel_send: Arc<Mutex<ParallelSendState>>,
+    parallel_anchor: Arc<Mutex<AnchorState>>,
     send_plan: Arc<SendPlanCache>,
     parallel_reservations: Arc<super::parallel::ParallelReservations>,
     parallel_receiver: Arc<super::parallel::ParallelReceiver>,
@@ -125,6 +126,7 @@ impl Peer {
         let negotiated_disguise = Arc::new(AtomicCell::new(None));
         let remote_cleanup_requested = Arc::new(AtomicCell::new(false));
         let parallel_send = Arc::new(Mutex::new(ParallelSendState::default()));
+        let parallel_anchor = Arc::new(Mutex::new(AnchorState::default()));
         let send_plan = Arc::new(SendPlanCache::default());
         let parallel_receiver = super::parallel::ParallelReceiver::new(packet_recv_chan.clone());
         let parallel_policy = Arc::new(super::parallel::ParallelPolicy::default());
@@ -147,6 +149,7 @@ impl Peer {
             }
         }));
         let parallel_send_copy = parallel_send.clone();
+        let parallel_anchor_copy = parallel_anchor.clone();
         let parallel_receiver_copy = parallel_receiver.clone();
         let parallel_policy_copy = parallel_policy.clone();
         let data_active = Arc::new(AtomicBool::new(false));
@@ -179,7 +182,7 @@ impl Peer {
                             let removed_conn = {
                                 let _lifecycle = conn_lifecycle_copy.lock().await;
                                 let anchor =
-                                    AnchorView::of(&parallel_policy_copy, &parallel_send_copy);
+                                    AnchorView::of(&parallel_policy_copy, &parallel_anchor_copy);
                                 let _update_guard = default_conn_update_lock_copy.lock();
                                 // Cleanup is conditional until the actual removal: a newer
                                 // preference or failed replacement must retain the fallback.
@@ -200,6 +203,7 @@ impl Peer {
                                     // a new bootstrap fills the temporarily empty map.
                                     if conns_copy.is_empty() {
                                         *parallel_send_copy.lock() = ParallelSendState::default();
+                                        *parallel_anchor_copy.lock() = AnchorState::default();
                                         parallel_receiver_copy.reset_epoch();
                                         parallel_policy_copy.reset();
                                         remote_cleanup_requested_copy.store(false);
@@ -240,6 +244,7 @@ impl Peer {
         let negotiated_disguise_copy = negotiated_disguise.clone();
         let parallel_policy_copy = parallel_policy.clone();
         let parallel_send_maintenance = parallel_send.clone();
+        let parallel_anchor_maintenance = parallel_anchor.clone();
         let send_plan_copy = send_plan.clone();
         let data_active_copy = data_active.clone();
         let parallel_receiver_diag = parallel_receiver.clone();
@@ -250,7 +255,7 @@ impl Peer {
                 crate::foundation::time::sleep(std::time::Duration::from_millis(250)).await;
                 reconcile_parallel_anchor(
                     &conns_copy,
-                    &parallel_send_maintenance,
+                    &parallel_anchor_maintenance,
                     &parallel_policy_copy,
                     peer_node_id,
                     &close_event_sender_copy,
@@ -258,15 +263,13 @@ impl Peer {
                 .await;
                 // After the anchor decision, so the next plan uses it.
                 send_plan_copy.invalidate();
-                let anchor = AnchorView::of(&parallel_policy_copy, &parallel_send_maintenance);
+                let anchor = AnchorView::of(&parallel_policy_copy, &parallel_anchor_maintenance);
                 if let Some(conn) =
                     select_preferred_conn(&conns_copy, &context_copy.flags(), &anchor)
                     && super::parallel::remote_offer(&conn.get_conn_info().features).is_some()
                 {
-                    let payload = parallel_policy_copy.control_payload(
-                        conn.local_parallel_offer(),
-                        parallel_send_maintenance.lock().pool_anchor,
-                    );
+                    let payload = parallel_policy_copy
+                        .control_payload(conn.local_parallel_offer(), anchor.key);
                     let mut packet = ZCPacket::new_with_payload(&payload);
                     let info = conn.get_conn_info();
                     packet.fill_peer_manager_hdr(
@@ -355,6 +358,7 @@ impl Peer {
             connection_binding,
             conn_maintenance_task,
             parallel_send,
+            parallel_anchor,
             send_plan,
             parallel_reservations: Arc::new(super::parallel::ParallelReservations::default()),
             parallel_receiver,
@@ -367,6 +371,7 @@ impl Peer {
         let lifecycle = self.conn_lifecycle.lock().await;
         if !self.conns.is_empty() && self.conns.iter().all(|c| c.value().is_closed()) {
             *self.parallel_send.lock() = ParallelSendState::default();
+            *self.parallel_anchor.lock() = AnchorState::default();
             self.parallel_receiver.reset_epoch();
             self.parallel_policy.reset();
         }
@@ -407,7 +412,7 @@ impl Peer {
             let mut state = self.parallel_send.lock();
             if let Some(member) = conn.parallel_member() {
                 if member.slot as u32 >= conn.parallel_target()
-                    || state.pool_anchor != Some((member.pool_id, member.epoch))
+                    || self.parallel_anchor.lock().key != Some((member.pool_id, member.epoch))
                 {
                     return Err(Error::WaitRespError(
                         "parallel pool epoch or slot does not match the live peer".into(),
@@ -424,11 +429,12 @@ impl Peer {
                 // The first bootstrap names a provisional anchor so members
                 // can be admitted at once; the maintenance round decides the
                 // anchor and retires members of a replaced one.
-                if state.pool_anchor.is_none()
+                let mut anchor_state = self.parallel_anchor.lock();
+                if anchor_state.key.is_none()
                     && let Some(anchor) = conn.cleanup_policy().shared_connection_key()
                 {
-                    state.pool_anchor = Some(anchor);
-                    state.anchor_since = Some(Instant::now());
+                    anchor_state.key = Some(anchor);
+                    anchor_state.since = Some(Instant::now());
                 }
                 self.parallel_receiver.authorize_epoch(remote_epoch);
             }

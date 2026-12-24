@@ -35,11 +35,18 @@ pub(super) struct ParallelSendState {
     /// When each member is expected to have transmitted what was queued on it.
     pub(super) busy_until: HashMap<PeerConnId, Instant>,
     pub(super) sent_bytes: HashMap<PeerConnId, u64>,
-    pub(super) pool_anchor: Option<(uuid::Uuid, uuid::Uuid)>,
-    /// When `pool_anchor` last changed; starts its selection window.
-    pub(super) anchor_since: Option<Instant>,
     /// Each flow's latest sequence; packets without a flow share one chain.
     pub(super) flows: HashMap<Option<crate::packet::FlowHash>, (u64, Instant)>,
+}
+
+/// The anchor the pool is built around, with the time it last changed. This
+/// belongs to pool topology, not to send sequencing: electing a new anchor or
+/// restarting its selection window must not reset the sender's flows.
+#[derive(Default)]
+pub(super) struct AnchorState {
+    pub(super) key: Option<(uuid::Uuid, uuid::Uuid)>,
+    /// When `key` last changed; starts its selection window.
+    pub(super) since: Option<Instant>,
 }
 
 /// How long after an anchor is chosen a clearly faster manual path may still
@@ -71,11 +78,11 @@ pub(super) struct AnchorView {
 }
 
 impl AnchorView {
-    pub(super) fn of(policy: &parallel::ParallelPolicy, state: &Mutex<ParallelSendState>) -> Self {
+    pub(super) fn of(policy: &parallel::ParallelPolicy, state: &Mutex<AnchorState>) -> Self {
         let remote = policy.remote_anchor();
         let (key, since) = {
             let state = state.lock();
-            (state.pool_anchor, state.anchor_since)
+            (state.key, state.since)
         };
         let Some(key) = key else {
             return Self::default();
@@ -146,8 +153,6 @@ impl Default for ParallelSendState {
             sequence: 0,
             busy_until: HashMap::new(),
             sent_bytes: HashMap::new(),
-            pool_anchor: None,
-            anchor_since: None,
             flows: HashMap::new(),
         }
     }
@@ -293,7 +298,7 @@ pub(super) fn compute_send_plan(
 /// anchor changed.
 pub(super) async fn reconcile_parallel_anchor(
     conns: &ConnMap,
-    state: &Mutex<ParallelSendState>,
+    state: &Mutex<AnchorState>,
     policy: &parallel::ParallelPolicy,
     peer_id: PeerId,
     close: &mpsc::Sender<PeerConnCloseEvent>,
@@ -345,7 +350,7 @@ pub(super) async fn reconcile_parallel_anchor(
     };
     let (current, since) = {
         let state = state.lock();
-        (state.pool_anchor, state.anchor_since)
+        (state.key, state.since)
     };
     // The lowest latency of the verified manual connections that carry the
     // current anchor: its bootstrap or members dialed into its pool.
@@ -385,11 +390,11 @@ pub(super) async fn reconcile_parallel_anchor(
         let mut state = state.lock();
         // Admission may have set the first anchor meanwhile; decide again on
         // the next round.
-        if state.pool_anchor != current || current == Some(desired) {
+        if state.key != current || current == Some(desired) {
             return false;
         };
-        state.pool_anchor = Some(desired);
-        state.anchor_since = Some(Instant::now());
+        state.key = Some(desired);
+        state.since = Some(Instant::now());
         desired
     };
     let obsolete: Vec<_> = conns
@@ -740,7 +745,7 @@ pub(super) async fn reconcile_peer_connections(
 
 impl Peer {
     pub(super) fn anchor_view(&self) -> AnchorView {
-        AnchorView::of(&self.parallel_policy, &self.parallel_send)
+        AnchorView::of(&self.parallel_policy, &self.parallel_anchor)
     }
 
     pub(super) fn send_plan(&self) -> Arc<SendPlan> {
