@@ -920,9 +920,6 @@ impl ParallelReceiver {
                 lane.last = now;
             }
             let mut ready = Vec::new();
-            if s.window.received(seq) {
-            } else if s.window.settled(seq) {
-            }
             #[cfg(test)]
             {
                 let key = if s.window.received(seq) {
