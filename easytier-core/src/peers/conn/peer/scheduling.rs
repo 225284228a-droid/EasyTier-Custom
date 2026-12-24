@@ -228,10 +228,11 @@ pub(super) fn compute_send_plan(
     let target = plan.target;
     let members = plan.members;
     let first_info = members.first().map(|conn| conn.get_conn_info());
-    let capable = first_info.as_ref().is_some_and(|info| {
-        parallel::remote_offer(&info.features).is_some()
-            && parallel::tx_epoch(&info.features).is_some()
-    });
+    // The v3 handshake token carries capability and tx epoch together, so a
+    // valid remote offer already proves both halves are present.
+    let capable = first_info
+        .as_ref()
+        .is_some_and(|info| parallel::remote_offer(&info.features).is_some());
     let mut state = parallel_send.lock();
     // Once striping has started it continues on a single member, so the
     // receiver keeps one ordered sequence.

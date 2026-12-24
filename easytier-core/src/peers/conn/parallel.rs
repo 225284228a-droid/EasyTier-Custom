@@ -20,9 +20,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Version 2 envelopes chain each packet to the previous one of its flow, and
-/// receivers order per flow; a version 1 peer stays on one connection.
-pub(crate) const FEATURE_PREFIX: &str = "p2p-parallel-v2:";
+/// Version 3 handshake carries both the offer and the connection's transmit
+/// epoch in one token. Envelopes still chain each packet to the previous one
+/// of its flow and receivers order per flow; an older custom peer stays on
+/// one connection, and official peers ignore unknown features.
+pub(crate) const FEATURE_PREFIX: &str = "p2p-parallel-v3:";
 /// Epoch, sequence and the distance back to the flow's previous packet.
 const ENVELOPE_SIZE: usize = 28;
 #[cfg(test)]
@@ -95,17 +97,7 @@ pub(crate) mod drops {
 }
 
 pub(crate) fn tx_epoch(features: &[String]) -> Option<uuid::Uuid> {
-    let mut offers = features.iter().filter(|f| f.starts_with("p2p-tx-"));
-    let epoch = offers
-        .next()?
-        .strip_prefix("p2p-tx-v1:")?
-        .parse::<uuid::Uuid>()
-        .ok()?;
-    if epoch.is_nil() || offers.next().is_some() {
-        None
-    } else {
-        Some(epoch)
-    }
+    handshake(features).map(|(_, epoch)| epoch)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -114,14 +106,22 @@ pub(crate) struct ParallelMemberToken {
     pub epoch: uuid::Uuid,
     pub slot: u8,
 }
+/// Pool claim token; only the member connection itself uses this prefix.
+pub(crate) const MEMBER_FEATURE_PREFIX: &str = "p2p-pool-v3:";
 tokio::task_local! { pub(crate) static DIAL_MEMBER: ParallelMemberToken; }
 impl ParallelMemberToken {
     pub(crate) fn feature(&self) -> String {
-        format!("p2p-pool-v1:{}:{}:{}", self.pool_id, self.epoch, self.slot)
+        format!(
+            "{MEMBER_FEATURE_PREFIX}{}:{}:{}",
+            self.pool_id, self.epoch, self.slot
+        )
     }
     pub(crate) fn from_features(features: &[String]) -> Option<Self> {
         let mut offers = features.iter().filter(|f| f.starts_with("p2p-pool-"));
-        let mut fields = offers.next()?.strip_prefix("p2p-pool-v1:")?.split(':');
+        let mut fields = offers
+            .next()?
+            .strip_prefix(MEMBER_FEATURE_PREFIX)?
+            .split(':');
         let pool_id = fields.next()?.parse::<uuid::Uuid>().ok()?;
         let epoch = fields.next()?.parse::<uuid::Uuid>().ok()?;
         let slot = fields.next()?.parse::<u8>().ok()?;
@@ -243,12 +243,13 @@ impl ParallelOffer {
             limit: context.parallel_connection_limit().clamp(1, 16),
         }
     }
-    pub(crate) fn feature(self) -> String {
+    pub(crate) fn feature(self, tx_epoch: uuid::Uuid) -> String {
         format!(
-            "{FEATURE_PREFIX}{}:{}:{}",
+            "{FEATURE_PREFIX}{}:{}:{}:{}",
             self.count,
             u8::from(self.disabled),
-            self.limit
+            self.limit,
+            tx_epoch
         )
     }
     fn bytes(self) -> [u8; 4] {
@@ -292,11 +293,11 @@ pub(crate) fn feature(count: u32, disabled: bool) -> String {
         disabled,
         limit: 16,
     }
-    .feature()
+    .feature(uuid::Uuid::from_u128(1))
 }
 
 /// Fail closed for unknown versions, duplicate offers and malformed values.
-pub(crate) fn remote_offer(features: &[String]) -> Option<ParallelOffer> {
+fn handshake(features: &[String]) -> Option<(ParallelOffer, uuid::Uuid)> {
     let mut offers = features.iter().filter(|f| f.starts_with("p2p-parallel-"));
     let mut fields = offers.next()?.strip_prefix(FEATURE_PREFIX)?.split(':');
     let count = fields.next()?.parse::<u32>().ok()?;
@@ -306,18 +307,27 @@ pub(crate) fn remote_offer(features: &[String]) -> Option<ParallelOffer> {
         _ => return None,
     };
     let limit = fields.next()?.parse::<u32>().ok()?;
+    let tx_epoch = fields.next()?.parse::<uuid::Uuid>().ok()?;
     if !(1..=16).contains(&count)
         || !(1..=16).contains(&limit)
+        || tx_epoch.is_nil()
         || fields.next().is_some()
         || offers.next().is_some()
     {
         return None;
     }
-    Some(ParallelOffer {
-        count,
-        disabled,
-        limit,
-    })
+    Some((
+        ParallelOffer {
+            count,
+            disabled,
+            limit,
+        },
+        tx_epoch,
+    ))
+}
+
+pub(crate) fn remote_offer(features: &[String]) -> Option<ParallelOffer> {
+    handshake(features).map(|(offer, _)| offer)
 }
 
 #[cfg(test)]
@@ -1199,6 +1209,25 @@ mod tests {
         .expect("capacity checks must keep draining the bounded delivery channel");
     }
     #[test]
+    fn member_claim_is_v3_and_fail_closed() {
+        let token = ParallelMemberToken {
+            pool_id: uuid::Uuid::from_u128(2),
+            epoch: uuid::Uuid::from_u128(3),
+            slot: 7,
+        };
+        let feature = token.feature();
+        assert!(feature.starts_with("p2p-pool-v3:"));
+        assert_eq!(ParallelMemberToken::from_features(&[feature]), Some(token));
+        assert!(
+            ParallelMemberToken::from_features(&[
+                "p2p-pool-v1:00000000-0000-0000-0000-000000000002:00000000-0000-0000-0000-000000000003:7"
+                    .into()
+            ])
+            .is_none()
+        );
+    }
+
+    #[test]
     fn offers_are_strict_and_symmetric() {
         for (left, right, want) in [(1, 1, 1), (2, 3, 3), (16, 16, 16), (1, 5, 3)] {
             assert_eq!(
@@ -1231,6 +1260,13 @@ mod tests {
             negotiated_target(16, false, &[feature(5, false), feature(5, false)]),
             1
         );
+        let token = feature(5, false);
+        assert_eq!(remote_offer(std::slice::from_ref(&token)).unwrap().count, 5);
+        assert_eq!(
+            tx_epoch(std::slice::from_ref(&token)),
+            Some(uuid::Uuid::from_u128(1))
+        );
+        assert!(tx_epoch(&["p2p-parallel-v3:5:0:16:not-a-uuid".into()]).is_none());
         assert_eq!(
             negotiated_target(16, false, &["p2p-parallel-v2:5:0".into()]),
             1

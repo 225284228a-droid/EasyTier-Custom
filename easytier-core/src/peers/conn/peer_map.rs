@@ -190,7 +190,15 @@ impl PeerMap {
         close_notifier: Arc<PeerConnCloseNotify>,
         origin: PeerConnectionOrigin,
     ) -> Option<url::Url> {
-        if !conn_info.is_client {
+        // A pool member is not a native manual path to its URL. If the anchor
+        // path dies, its members must not keep the URL "alive" and suppress
+        // the reconnect that restores the path.
+        if !conn_info.is_client
+            || conn_info
+                .features
+                .iter()
+                .any(|feature| feature.starts_with(super::parallel::MEMBER_FEATURE_PREFIX))
+        {
             return None;
         }
 

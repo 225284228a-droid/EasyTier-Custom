@@ -286,7 +286,7 @@ mod native_http3 {
                             !conn
                                 .features
                                 .iter()
-                                .any(|feature| feature.starts_with("p2p-pool-v1:"))
+                                .any(|feature| feature.starts_with("p2p-pool-v3:"))
                         })
                         .filter_map(|conn| {
                             conn.tunnel
@@ -632,7 +632,7 @@ mod native_http3 {
                 .find(|conn| {
                     conn.features
                         .iter()
-                        .any(|feature| feature.starts_with("p2p-pool-v1:"))
+                        .any(|feature| feature.starts_with("p2p-pool-v3:"))
                 })
                 .unwrap();
             let old_id = member.conn_id.clone();
@@ -741,7 +741,7 @@ mod native_http3 {
             let is_member = |conn: &&easytier_proto::core_peer::peer::PeerConnInfo| {
                 conn.features
                     .iter()
-                    .any(|feature| feature.starts_with("p2p-pool-v1:"))
+                    .any(|feature| feature.starts_with("p2p-pool-v3:"))
             };
             let remote_url = |conn: &&easytier_proto::core_peer::peer::PeerConnInfo| {
                 conn.tunnel

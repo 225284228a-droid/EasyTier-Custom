@@ -28,8 +28,7 @@ impl PeerConn {
             return features.clone();
         }
         let mut features = self.local_features();
-        features.push(self.local_parallel_offer().feature());
-        features.push(format!("p2p-tx-v1:{}", self.parallel_tx_epoch));
+        features.push(self.local_parallel_offer().feature(self.parallel_tx_epoch));
         if let Some(member) = &self.parallel_member {
             features.push(member.feature());
         }
@@ -110,7 +109,6 @@ impl PeerConn {
     fn parallel_offers(&self) -> Option<(parallel::ParallelOffer, parallel::ParallelOffer)> {
         let features = &self.info.as_ref().unwrap().features;
         let handshake_offer = parallel::remote_offer(features)?;
-        parallel::tx_epoch(features)?;
         if self.is_attached()
             || self.origin == PeerConnectionOrigin::OverlayRing
             || self.tunnel_info.as_ref().is_none_or(|t| {

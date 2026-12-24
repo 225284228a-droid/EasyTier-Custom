@@ -403,9 +403,7 @@ impl Peer {
             *binding = Some(conn_pubkey);
         }
 
-        if super::parallel::remote_offer(&conn_info.features).is_some()
-            && let Some(remote_epoch) = super::parallel::tx_epoch(&conn_info.features)
-        {
+        if let Some(remote_epoch) = super::parallel::tx_epoch(&conn_info.features) {
             let mut state = self.parallel_send.lock();
             if let Some(member) = conn.parallel_member() {
                 if member.slot as u32 >= conn.parallel_target()
