@@ -444,17 +444,43 @@ impl NetworkConfigExt for NetworkConfig {
                         index, pf.bind_ip, pf.bind_port, pf.dst_ip, pf.dst_port, detail
                     )
                 };
-                let parse_ip = |field: &str, ip: &str| -> anyhow::Result<std::net::IpAddr> {
-                    ip.parse().with_context(|| {
-                        rule(format!("{field} address {ip:?} is not a valid IP address"))
-                    })
-                };
-                let parse_port = |field: &str, port: u32| -> anyhow::Result<u16> {
-                    // Port 0 stays legal: it binds an OS-assigned port.
-                    u16::try_from(port).with_context(|| {
-                        rule(format!("{field} port {port} must be between 0 and 65535"))
-                    })
-                };
+                let parse_addr =
+                    |field: &str, ip: &str, port: u32| -> anyhow::Result<std::net::SocketAddr> {
+                        let invalid_ip = || {
+                            anyhow::anyhow!(rule(format!(
+                                "{field} address {ip:?} is not a valid IP address"
+                            )))
+                        };
+                        let (address, scope_id) = match ip.split_once('%') {
+                            Some((address, scope)) => {
+                                if address.parse::<std::net::Ipv6Addr>().is_err() {
+                                    return Err(invalid_ip());
+                                }
+                                let scope = scope.parse::<u32>().map_err(|_| invalid_ip())?;
+                                let address = address
+                                    .parse::<std::net::IpAddr>()
+                                    .map_err(|_| invalid_ip())?;
+                                (address, Some(scope))
+                            }
+                            None => (
+                                ip.parse::<std::net::IpAddr>().map_err(|_| invalid_ip())?,
+                                None,
+                            ),
+                        };
+                        // Port 0 stays legal: it binds an OS-assigned port.
+                        let port = u16::try_from(port).with_context(|| {
+                            rule(format!("{field} port {port} must be between 0 and 65535"))
+                        })?;
+                        Ok(match (address, scope_id) {
+                            (std::net::IpAddr::V6(address), Some(scope_id)) => {
+                                std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                                    address, port, 0, scope_id,
+                                ))
+                            }
+                            (address, None) => std::net::SocketAddr::new(address, port),
+                            _ => return Err(invalid_ip()),
+                        })
+                    };
                 let proto = pf.proto.to_lowercase();
                 if !matches!(proto.as_str(), "tcp" | "udp") {
                     anyhow::bail!(rule(format!("protocol {:?} must be tcp or udp", pf.proto)));
@@ -462,14 +488,8 @@ impl NetworkConfigExt for NetworkConfig {
                 forwards.push(PortForwardConfig {
                     comment: pf.comment.clone(),
                     rule: PortForwardRule {
-                        bind_addr: SocketAddr::new(
-                            parse_ip("bind", &pf.bind_ip)?,
-                            parse_port("bind", pf.bind_port)?,
-                        ),
-                        dst_addr: SocketAddr::new(
-                            parse_ip("destination", &pf.dst_ip)?,
-                            parse_port("destination", pf.dst_port)?,
-                        ),
+                        bind_addr: parse_addr("bind", &pf.bind_ip, pf.bind_port)?,
+                        dst_addr: parse_addr("destination", &pf.dst_ip, pf.dst_port)?,
                         proto,
                     },
                 });

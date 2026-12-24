@@ -976,7 +976,7 @@ mod tests {
         let temporary = compiled
             .members
             .iter()
-            .find(|member| member.device_id == "device-b")
+            .find(|member| member.device_id == DEVICE_B.to_string())
             .unwrap();
         let acl = temporary
             .network_config
@@ -1017,7 +1017,7 @@ mod tests {
         candidate.network_secret.clear();
         let compiled = compile(&candidate).unwrap();
         for member in compiled.members {
-            let temporary = member.device_id == "device-b";
+            let temporary = member.device_id == DEVICE_B.to_string();
             assert_eq!(
                 member.network_config.network_secret.as_deref(),
                 if temporary { None } else { Some("") }
