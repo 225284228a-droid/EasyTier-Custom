@@ -446,9 +446,14 @@ impl NetworkConfigExt for NetworkConfig {
                 };
                 let parse_addr =
                     |field: &str, ip: &str, port: u32| -> anyhow::Result<std::net::SocketAddr> {
+                        let raw_ip = ip;
+                        let ip = raw_ip
+                            .strip_prefix('[')
+                            .and_then(|inner| inner.strip_suffix(']'))
+                            .unwrap_or(raw_ip);
                         let invalid_ip = || {
                             anyhow::anyhow!(rule(format!(
-                                "{field} address {ip:?} is not a valid IP address"
+                                "{field} address {raw_ip:?} is not a valid IP address"
                             )))
                         };
                         let (address, scope_id) = match ip.split_once('%') {

@@ -1004,7 +1004,7 @@ mod tests {
         let permanent = compiled
             .members
             .iter()
-            .find(|member| member.device_id == "device-a")
+            .find(|member| member.device_id == DEVICE_A.to_string())
             .unwrap();
         assert_eq!(permanent.network_config.acl, None);
     }
