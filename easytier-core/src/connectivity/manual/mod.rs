@@ -401,7 +401,7 @@ impl ManualConnectorState {
         &self,
         url: &Url,
         url_is_alive: impl FnOnce(&Url) -> bool,
-        peer_has_manual_connection: impl FnOnce(PeerId) -> bool,
+        url_redundant_for_peer: impl FnOnce(PeerId) -> bool,
     ) -> bool {
         if url_is_alive(url) {
             return true;
@@ -410,10 +410,10 @@ impl ManualConnectorState {
             .last_connected_peers
             .get(url)
             .map(|entry| *entry.value());
-        // A different manual URL may have won the shared cleanup ordering.
-        // Keep this URL available as a fallback, but avoid reopening it until
-        // the agreed, verified manual replacement is gone.
-        peer_id.is_some_and(peer_has_manual_connection)
+        // Another manual path to the same peer may make this one redundant.
+        // Keep the URL available as a fallback, but avoid reopening it until
+        // the peer would take it back.
+        peer_id.is_some_and(url_redundant_for_peer)
     }
 }
 
@@ -688,7 +688,7 @@ fn manual_connection_satisfied(
     state.connection_satisfied(
         url,
         |url| client_url_is_alive(peer_manager, url),
-        |peer_id| peer_manager.has_usable_manual_connection(peer_id),
+        |peer_id| peer_manager.manual_url_redundant(peer_id, url.scheme()),
     )
 }
 

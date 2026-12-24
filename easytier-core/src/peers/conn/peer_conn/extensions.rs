@@ -103,14 +103,11 @@ impl PeerConn {
         self.parallel_tx_epoch
     }
 
-    pub(crate) fn parallel_target(&self) -> u32 {
+    /// Both ends' offers when this connection can carry striped traffic.
+    fn parallel_offers(&self) -> Option<(parallel::ParallelOffer, parallel::ParallelOffer)> {
         let features = &self.info.as_ref().unwrap().features;
-        let Some(handshake_offer) = parallel::remote_offer(features) else {
-            return 1;
-        };
-        if parallel::tx_epoch(features).is_none() {
-            return 1;
-        }
+        let handshake_offer = parallel::remote_offer(features)?;
+        parallel::tx_epoch(features)?;
         if self.is_attached()
             || self.tunnel_info.as_ref().is_none_or(|t| {
                 matches!(
@@ -119,21 +116,32 @@ impl PeerConn {
                 )
             })
         {
-            return 1;
+            return None;
         }
         if self.parallel_member.is_some()
-            && parallel::ParallelMemberToken::from_features(&self.info.as_ref().unwrap().features)
-                .as_ref()
+            && parallel::ParallelMemberToken::from_features(features).as_ref()
                 != self.parallel_member.as_ref()
         {
-            return 1;
+            return None;
         }
         let remote = self
             .parallel_policy
             .as_ref()
             .and_then(|policy| policy.remote())
             .unwrap_or(handshake_offer);
-        self.local_parallel_offer().target(remote)
+        Some((self.local_parallel_offer(), remote))
+    }
+
+    pub(crate) fn parallel_target(&self) -> u32 {
+        self.parallel_offers()
+            .map_or(1, |(local, remote)| local.target(remote))
+    }
+
+    /// Neither end has disabled parallel transport and this connection can
+    /// carry it, whatever the negotiated count.
+    pub(crate) fn parallel_allowed(&self) -> bool {
+        self.parallel_offers()
+            .is_some_and(|(local, remote)| !local.disabled && !remote.disabled)
     }
 
     /// Upload rate measured from what the peer reported receiving; zero

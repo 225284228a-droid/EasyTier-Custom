@@ -35,9 +35,79 @@ pub(super) struct ParallelSendState {
     pub(super) busy_until: HashMap<PeerConnId, Instant>,
     pub(super) sent_bytes: HashMap<PeerConnId, u64>,
     pub(super) pool_anchor: Option<(uuid::Uuid, uuid::Uuid)>,
+    /// When `pool_anchor` last changed; starts its selection window.
+    pub(super) anchor_since: Option<Instant>,
     /// Each flow's latest sequence; packets without a flow share one chain.
     pub(super) flows: HashMap<Option<crate::packet::flow::FlowKey>, (u64, Instant)>,
 }
+
+/// How long after an anchor is chosen a clearly faster manual path may still
+/// replace it. Other manual paths stay open until then, so their latency can
+/// be compared.
+pub(super) const ANCHOR_SELECTION_WINDOW: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(5)
+};
+
+/// A manual path replaces the anchor within its selection window only when it
+/// is faster by at least a tenth of the anchor's latency and by 2 ms.
+const ANCHOR_GAIN_DIVISOR: u64 = 10;
+const ANCHOR_MIN_GAIN_US: u64 = 2_000;
+
+/// The anchor a peer's connections are built around: the pool ID member
+/// tokens carry and, for manual paths, the manual connection that is kept and
+/// expanded. The smaller peer ID chooses it and the other end follows; both
+/// echo their anchor in parallel control messages.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct AnchorView {
+    pub(super) key: Option<(uuid::Uuid, uuid::Uuid)>,
+    /// The remote's latest control message carries `key` too.
+    pub(super) agreed: bool,
+    /// Both ends use `key` and its selection window has passed, so other
+    /// manual paths may be retired.
+    pub(super) settled: bool,
+}
+
+impl AnchorView {
+    pub(super) fn of(policy: &parallel::ParallelPolicy, state: &Mutex<ParallelSendState>) -> Self {
+        let remote = policy.remote_anchor();
+        let (key, since) = {
+            let state = state.lock();
+            (state.pool_anchor, state.anchor_since)
+        };
+        let Some(key) = key else {
+            return Self::default();
+        };
+        let agreed = remote == Some(key);
+        Self {
+            key: Some(key),
+            agreed,
+            settled: agreed && since.is_some_and(|t| t.elapsed() >= ANCHOR_SELECTION_WINDOW),
+        }
+    }
+
+    /// The bootstrap connection that names the anchor.
+    pub(super) fn is_anchor(&self, conn: &PeerConn) -> bool {
+        self.key.is_some()
+            && conn.parallel_member().is_none()
+            && conn.cleanup_policy().shared_connection_key() == self.key
+    }
+
+    /// The anchor or a member dialed into its pool.
+    pub(super) fn in_pool(&self, conn: &PeerConn) -> bool {
+        self.is_anchor(conn)
+            || conn
+                .parallel_member()
+                .is_some_and(|member| Some((member.pool_id, member.epoch)) == self.key)
+    }
+}
+
+fn clearly_faster(candidate_us: u64, current_us: u64) -> bool {
+    let gain = (current_us / ANCHOR_GAIN_DIVISOR).max(ANCHOR_MIN_GAIN_US);
+    candidate_us.saturating_add(gain) <= current_us
+}
+
 /// A flow quiet for this long starts a new chain: its earlier packets have
 /// long been handed on or given up.
 const FLOW_IDLE: Duration = Duration::from_secs(2);
@@ -76,6 +146,7 @@ impl Default for ParallelSendState {
             busy_until: HashMap::new(),
             sent_bytes: HashMap::new(),
             pool_anchor: None,
+            anchor_since: None,
             flows: HashMap::new(),
         }
     }
@@ -150,8 +221,9 @@ pub(super) fn compute_send_plan(
     generation: u64,
     parallel_send: &Mutex<ParallelSendState>,
     receiver: &parallel::ParallelReceiver,
+    anchor: &AnchorView,
 ) -> SendPlan {
-    let (target, members) = parallel_members(conns, flags);
+    let (target, members) = parallel_members(conns, flags, anchor);
     let first_info = members.first().map(|conn| conn.get_conn_info());
     let capable = first_info.as_ref().is_some_and(|info| {
         parallel::remote_offer(&info.features).is_some()
@@ -209,8 +281,12 @@ pub(super) fn compute_send_plan(
     }
 }
 
-pub(super) fn parallel_members(conns: &ConnMap, flags: &Flags) -> (u32, Vec<ArcPeerConn>) {
-    let Some(preferred) = select_preferred_conn(conns, flags) else {
+pub(super) fn parallel_members(
+    conns: &ConnMap,
+    flags: &Flags,
+    anchor: &AnchorView,
+) -> (u32, Vec<ArcPeerConn>) {
+    let Some(preferred) = select_preferred_conn(conns, flags, anchor) else {
         return (1, Vec::new());
     };
     let target = preferred.parallel_target();
@@ -223,15 +299,6 @@ pub(super) fn parallel_members(conns: &ConnMap, flags: &Flags) -> (u32, Vec<ArcP
         .rsplit('-')
         .next()
         .unwrap_or(&tunnel.tunnel_type);
-    let manual_url = if preferred.is_manual() {
-        if preferred_info.is_client {
-            tunnel.remote_addr.clone()
-        } else {
-            tunnel.local_addr.clone()
-        }
-    } else {
-        None
-    };
     let mut members: Vec<_> = conns
         .iter()
         .filter_map(|entry| {
@@ -247,14 +314,16 @@ pub(super) fn parallel_members(conns: &ConnMap, flags: &Flags) -> (u32, Vec<ArcP
             if info_tunnel.tunnel_type.rsplit('-').next() != Some(protocol) {
                 return None;
             }
+            // A manual pool holds every manual path of its protocol and the
+            // members dialed into it. Both ends see the same connections, so
+            // no address is compared.
             if preferred.is_manual()
-                && (!conn.is_manual()
-                    || info.is_client != preferred_info.is_client
-                    || (if info.is_client {
-                        info_tunnel.remote_addr
-                    } else {
-                        info_tunnel.local_addr
-                    }) != manual_url)
+                && conn.get_conn_id() != preferred.get_conn_id()
+                && !(conn.is_manual()
+                    && (anchor.in_pool(conn)
+                        || (conn.parallel_member().is_none()
+                            && preferred.parallel_allowed()
+                            && conn.parallel_allowed())))
             {
                 return None;
             }
@@ -262,6 +331,9 @@ pub(super) fn parallel_members(conns: &ConnMap, flags: &Flags) -> (u32, Vec<ArcP
         })
         .collect();
     members.sort_by_key(|c| c.cleanup_policy().shared_connection_key());
+    if preferred.is_manual() {
+        return manual_pool(&preferred, target, members);
+    }
     if target > 1 {
         let mut slots = std::collections::BTreeSet::new();
         members.retain(|c| slots.insert(c.parallel_member().map_or(0, |m| m.slot)));
@@ -270,45 +342,146 @@ pub(super) fn parallel_members(conns: &ConnMap, flags: &Flags) -> (u32, Vec<ArcP
     (target, members)
 }
 
+/// Every manual path stays in the pool, up to the connection limit, and
+/// members dialed into the anchor's pool fill it up to the negotiated target.
+/// With two paths the pool stripes even when the negotiated target is one.
+/// `candidates` are sorted by shared connection key.
+fn manual_pool(
+    preferred: &ArcPeerConn,
+    target: u32,
+    candidates: Vec<ArcPeerConn>,
+) -> (u32, Vec<ArcPeerConn>) {
+    let lead = preferred.get_conn_id();
+    let (mut paths, mut slots): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .partition(|conn| conn.parallel_member().is_none());
+    // The selected connection always stays and leads: it is the anchor, or a
+    // member of its pool once the anchor's own connection is gone. Stable
+    // sorts keep the shared key order otherwise, so both ends agree.
+    paths.sort_by_key(|conn| conn.get_conn_id() != lead);
+    paths.truncate((preferred.parallel_connection_limit() as usize).max(1));
+    let size = (target as usize).max(paths.len());
+    // The lowest slots are kept; one connection per slot.
+    slots.sort_by_key(|conn| {
+        (
+            conn.get_conn_id() != lead,
+            conn.parallel_member().map_or(0, |m| m.slot),
+        )
+    });
+    let mut taken = std::collections::BTreeSet::new();
+    slots.retain(|conn| taken.insert(conn.parallel_member().map_or(0, |m| m.slot)));
+    slots.truncate(size - paths.len());
+    let mut members = paths;
+    members.extend(slots);
+    members.sort_by_key(|conn| conn.get_conn_id() != lead);
+    (size as u32, members)
+}
+
+/// The end with the smaller peer ID chooses the anchor; the other follows the
+/// anchor in its control messages. A verified manual path wins over
+/// automatic bootstraps. Among manual paths the fastest is chosen, a clearly
+/// faster one replaces it only within the selection window, and it is kept
+/// while a verified manual connection still carries it. Returns whether the
+/// anchor changed.
 pub(super) async fn reconcile_parallel_anchor(
     conns: &ConnMap,
     state: &Mutex<ParallelSendState>,
     policy: &parallel::ParallelPolicy,
     peer_id: PeerId,
     close: &mpsc::Sender<PeerConnCloseEvent>,
-) {
-    let bootstraps: Vec<_> = conns
+) -> bool {
+    let live: Vec<ArcPeerConn> = conns
+        .iter()
+        .filter(|conn| !conn.value().is_closed())
+        .map(|conn| conn.value().clone())
+        .collect();
+    let bootstraps: Vec<_> = live
         .iter()
         .filter(|conn| {
-            !conn.value().is_closed()
-                && conn.value().parallel_member().is_none()
-                && parallel::remote_offer(&conn.value().get_conn_info().features).is_some()
+            conn.parallel_member().is_none()
+                && parallel::remote_offer(&conn.get_conn_info().features).is_some()
         })
-        .filter_map(|conn| conn.value().cleanup_policy().shared_connection_key())
+        .collect();
+    let keys: Vec<_> = bootstraps
+        .iter()
+        .filter_map(|conn| conn.cleanup_policy().shared_connection_key())
         .collect();
     let my_peer = conns
         .iter()
         .next()
         .map(|conn| conn.value().get_conn_info().my_peer_id);
-    let remote_authority = if my_peer.is_some_and(|my| peer_id < my) {
+    let follower = my_peer.is_some_and(|my| peer_id < my);
+    let remote_authority = if follower {
         policy.remote_anchor()
     } else {
         None
     };
-    let candidate = remote_authority.or_else(|| bootstraps.iter().min().copied());
-    let Some(candidate) = candidate else { return };
+    let verified_manual = |conn: &ArcPeerConn| {
+        let latency = conn.get_stats().latency_us;
+        (conn.is_manual() && latency > 0).then_some(latency)
+    };
+    // (latency, key) of every verified manual path; only the deciding end
+    // compares latency.
+    let manual: Vec<_> = if follower {
+        Vec::new()
+    } else {
+        bootstraps
+            .iter()
+            .filter_map(|conn| {
+                Some((
+                    verified_manual(conn)?,
+                    conn.cleanup_policy().shared_connection_key()?,
+                ))
+            })
+            .collect()
+    };
+    let (current, since) = {
+        let state = state.lock();
+        (state.pool_anchor, state.anchor_since)
+    };
+    // The lowest latency of the verified manual connections that carry the
+    // current anchor: its bootstrap or members dialed into its pool.
+    let current_manual = current.and_then(|key| {
+        let view = AnchorView {
+            key: Some(key),
+            ..Default::default()
+        };
+        live.iter()
+            .filter(|conn| view.in_pool(conn))
+            .filter_map(verified_manual)
+            .min()
+    });
+    let desired = if let Some(remote) = remote_authority {
+        remote
+    } else if let Some(&(best_latency, best)) = manual.iter().min() {
+        let in_window = since.is_some_and(|t| t.elapsed() < ANCHOR_SELECTION_WINDOW);
+        match (current, current_manual) {
+            (Some(current), Some(latency))
+                if !(in_window && clearly_faster(best_latency, latency)) =>
+            {
+                current
+            }
+            _ => best,
+        }
+    } else if let (Some(current), Some(_)) = (current, current_manual) {
+        current
+    } else {
+        let Some(candidate) = keys.iter().min().copied() else {
+            return false;
+        };
+        current
+            .filter(|old| keys.contains(old))
+            .map_or(candidate, |old| old.min(candidate))
+    };
     let anchor = {
         let mut state = state.lock();
-        let desired = remote_authority.unwrap_or_else(|| {
-            state
-                .pool_anchor
-                .filter(|old| bootstraps.contains(old))
-                .map_or(candidate, |old| old.min(candidate))
-        });
-        if state.pool_anchor == Some(desired) {
-            return;
+        // Admission may have set the first anchor meanwhile; decide again on
+        // the next round.
+        if state.pool_anchor != current || current == Some(desired) {
+            return false;
         };
         state.pool_anchor = Some(desired);
+        state.anchor_since = Some(Instant::now());
         desired
     };
     let obsolete: Vec<_> = conns
@@ -323,6 +496,7 @@ pub(super) async fn reconcile_parallel_anchor(
     for id in obsolete {
         let _ = close.send(PeerConnCloseEvent::Closed(id)).await;
     }
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -337,8 +511,9 @@ pub(super) enum PeerConnCloseEvent {
 }
 
 /// Revalidate a queued cleanup against the live replacement and the immutable
-/// ordering both endpoints advertised. Manual paths use a shared total order;
-/// automatic paths must be strictly worse under both protocol preferences.
+/// ordering both endpoints advertised. Manual paths yield to the agreed
+/// anchor; automatic paths must be strictly worse under both protocol
+/// preferences.
 fn redundant_conn_eligible(
     conn: &PeerConn,
     replacement: &PeerConn,
@@ -346,6 +521,7 @@ fn redundant_conn_eligible(
     proposed_use_disguise: bool,
     negotiated: Option<bool>,
     proposed_policy: &CleanupPolicyPair,
+    anchor: &AnchorView,
 ) -> bool {
     if !flags.close_redundant_conns_when_disguised
         || conn.get_conn_id() == replacement.get_conn_id()
@@ -358,14 +534,12 @@ fn redundant_conn_eligible(
         return false;
     }
     if replacement.is_manual() {
-        // RTT and local IDs can select different winners at the two ends.
-        // A shared, strict order also prevents crossed cleanup of two manual
-        // connections, including when only one endpoint has enabled cleanup.
+        // The two ends measure different RTTs, so only the anchor the
+        // deciding end chose may retire another manual path, once both ends
+        // use it and its latency comparison has settled. This also prevents
+        // crossed cleanup when only one endpoint has enabled cleanup.
         return !conn.is_manual()
-            || matches!(
-                (replacement.cleanup_policy().shared_connection_key(), conn.cleanup_policy().shared_connection_key()),
-                (Some(replacement), Some(candidate)) if replacement < candidate
-            );
+            || (anchor.settled && anchor.in_pool(replacement) && !anchor.in_pool(conn));
     }
     if !conn.can_retire_as_redundant()
         || negotiated != Some(proposed_use_disguise)
@@ -389,6 +563,7 @@ impl PeerConnCloseEvent {
         conns: &ConnMap,
         flags: &Flags,
         negotiated: Option<bool>,
+        anchor: &AnchorView,
     ) -> Option<PeerConnId> {
         match self {
             Self::Closed(id) => Some(*id),
@@ -407,6 +582,7 @@ impl PeerConnCloseEvent {
                     *use_disguise,
                     negotiated,
                     policy,
+                    anchor,
                 )
                 .then_some(*conn_id)
             }
@@ -464,7 +640,14 @@ pub(super) fn conn_protocol_rank(conn: &PeerConn, flags: &Flags) -> Option<u8> {
     )
 }
 
-pub(super) fn select_preferred_conn(conns: &ConnMap, flags: &Flags) -> Option<ArcPeerConn> {
+/// Manual paths rank the agreed anchor first, then the members of its pool,
+/// then by the connection identity both ends share; RTT would let the two
+/// ends pick different paths.
+pub(super) fn select_preferred_conn(
+    conns: &ConnMap,
+    flags: &Flags,
+    anchor: &AnchorView,
+) -> Option<ArcPeerConn> {
     conns
         .iter()
         .filter(|conn| !conn.value().is_closed())
@@ -475,11 +658,13 @@ pub(super) fn select_preferred_conn(conns: &ConnMap, flags: &Flags) -> Option<Ar
                 conn.is_hole_punched() || conn.is_manual() || conn.parallel_target() > 1,
                 conn_protocol_rank(conn, flags).unwrap_or(1),
             );
-            let manual_key = if conn.is_manual() {
-                conn.cleanup_policy().shared_connection_key()
-            } else {
-                None
-            };
+            let manual_key = conn.is_manual().then(|| {
+                (
+                    !anchor.in_pool(conn),
+                    !anchor.is_anchor(conn),
+                    conn.cleanup_policy().shared_connection_key(),
+                )
+            });
             let protocol = if conn.parallel_target() > 1 && !conn.is_manual() {
                 conn.get_conn_info()
                     .tunnel
@@ -499,6 +684,7 @@ pub(super) fn select_preferred_conn(conns: &ConnMap, flags: &Flags) -> Option<Ar
         .map(|conn| conn.value().clone())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn reconcile_peer_connections(
     conns: &ConnMap,
     flags: &Flags,
@@ -507,17 +693,22 @@ pub(super) async fn reconcile_peer_connections(
     update_lock: &Mutex<()>,
     close_event_sender: &mpsc::Sender<PeerConnCloseEvent>,
     peer_id: PeerId,
+    anchor: &AnchorView,
 ) {
     let (replacement, use_disguise) = {
         let _update_guard = update_lock.lock();
         let use_disguise = use_disguise_preference(flags, negotiated_disguise.load());
-        let selected = select_preferred_conn(conns, flags);
+        let selected = select_preferred_conn(conns, flags, anchor);
         default_conn.store(selected.clone());
         (selected, use_disguise)
     };
+    // Another manual path stays until the anchor has settled: the deciding
+    // end may still switch to it, and the other end must not retire the path
+    // it is about to choose.
+    let retirable = |conn: &PeerConn| !conn.is_manual() || anchor.in_pool(conn) || anchor.settled;
     // A negotiated pool retains its members. Retire the previous protocol only
     // once the selected pool has passed ping on every required member.
-    let (target, members) = parallel_members(conns, flags);
+    let (target, members) = parallel_members(conns, flags, anchor);
     if target > 1 {
         if members.len() < target as usize {
             return;
@@ -534,7 +725,8 @@ pub(super) async fn reconcile_peer_connections(
             .filter(|c| {
                 !member_ids.contains(c.key())
                     && c.value().get_stats().latency_us > 0
-                    && (c.value().can_retire_as_redundant() || c.value().parallel_target() > 1)
+                    && (c.value().can_retire_as_redundant() || c.value().parallel_allowed())
+                    && retirable(c.value())
             })
             .map(|c| *c.key())
             .collect();
@@ -553,7 +745,9 @@ pub(super) async fn reconcile_peer_connections(
         let keep = members[0].get_conn_id();
         let stale: Vec<_> = conns
             .iter()
-            .filter(|conn| *conn.key() != keep && !conn.value().is_attached())
+            .filter(|conn| {
+                *conn.key() != keep && !conn.value().is_attached() && retirable(conn.value())
+            })
             .map(|conn| *conn.key())
             .collect();
         for conn in stale {
@@ -597,6 +791,7 @@ pub(super) async fn reconcile_peer_connections(
                     use_disguise,
                     negotiated,
                     &policy,
+                    anchor,
                 )
         })
         .map(|entry| entry.key().to_owned())
@@ -631,6 +826,10 @@ pub(super) async fn reconcile_peer_connections(
 }
 
 impl Peer {
+    pub(super) fn anchor_view(&self) -> AnchorView {
+        AnchorView::of(&self.parallel_policy, &self.parallel_send)
+    }
+
     pub(super) fn send_plan(&self) -> Arc<SendPlan> {
         let generation = self.send_plan.generation.load(Ordering::Acquire);
         if let Some(plan) = self.send_plan.plan.load().as_ref()
@@ -644,6 +843,7 @@ impl Peer {
             generation,
             &self.parallel_send,
             &self.parallel_receiver,
+            &self.anchor_view(),
         ));
         self.send_plan.plan.store(Some(plan.clone()));
         // An invalidation raced with this computation: do not keep its
@@ -756,8 +956,9 @@ impl Peer {
     pub(crate) fn parallel_connection_status(
         &self,
     ) -> crate::proto::common::ParallelConnectionStatus {
-        let (target, members) = parallel_members(&self.conns, &self.context.flags());
-        let selected = select_preferred_conn(&self.conns, &self.context.flags());
+        let anchor = self.anchor_view();
+        let (target, members) = parallel_members(&self.conns, &self.context.flags(), &anchor);
+        let selected = select_preferred_conn(&self.conns, &self.context.flags(), &anchor);
         crate::proto::common::ParallelConnectionStatus {
             target,
             active_conn_ids: members
@@ -803,11 +1004,21 @@ impl Peer {
         &self,
         requested: Option<&str>,
     ) -> Option<parallel::ParallelDialReservation> {
-        let (target, members) = parallel_members(&self.conns, &self.context.flags());
+        let anchor = self.anchor_view();
+        // The remote admits members of the pool it agreed on only; a manual
+        // path expands once the deciding end has made it the anchor.
+        let (pool_id, epoch) = anchor.key.filter(|_| anchor.agreed)?;
+        let (target, members) = parallel_members(&self.conns, &self.context.flags(), &anchor);
         if target <= 1 {
             return None;
         }
-        let selected = select_preferred_conn(&self.conns, &self.context.flags())?;
+        let selected = select_preferred_conn(&self.conns, &self.context.flags(), &anchor)?;
+        if selected.is_manual() && !anchor.in_pool(&selected) {
+            return None;
+        }
+        // Slots number the members dialed into the pool, up to the
+        // negotiated target; extra manual paths only enlarge the pool.
+        let slot_range = selected.parallel_target();
         let info = selected.get_conn_info();
         let tunnel = info.tunnel.as_ref()?;
         let current = tunnel.tunnel_type.rsplit('-').next()?;
@@ -864,7 +1075,6 @@ impl Peer {
         {
             return None;
         }
-        let (pool_id, epoch) = self.parallel_send.lock().pool_anchor?;
         let occupied = self
             .conns
             .iter()
@@ -878,11 +1088,12 @@ impl Peer {
             .map(|c| c.value().parallel_member().map_or(0, |m| m.slot))
             .collect();
         self.parallel_reservations
-            .reserve(pool_id, epoch, target, &occupied)
+            .reserve(pool_id, epoch, slot_range, &occupied)
     }
 
     pub(crate) fn parallel_manual_url(&self) -> Option<url::Url> {
-        let selected = select_preferred_conn(&self.conns, &self.context.flags())?;
+        let selected =
+            select_preferred_conn(&self.conns, &self.context.flags(), &self.anchor_view())?;
         let info = selected.get_conn_info();
         if !selected.is_manual() || !info.is_client {
             return None;
@@ -891,7 +1102,8 @@ impl Peer {
     }
 
     pub(crate) fn parallel_default_protocol(&self) -> Option<String> {
-        let selected = select_preferred_conn(&self.conns, &self.context.flags())?;
+        let selected =
+            select_preferred_conn(&self.conns, &self.context.flags(), &self.anchor_view())?;
         if selected.parallel_target() <= 1 || selected.is_manual() {
             return None;
         }
@@ -912,9 +1124,10 @@ impl Peer {
 
     pub(crate) fn has_connection_at_least_as_preferred(&self, target_scheme: &str) -> bool {
         let flags = self.context.flags();
-        let (target, members) = parallel_members(&self.conns, &flags);
+        let anchor = self.anchor_view();
+        let (target, members) = parallel_members(&self.conns, &flags, &anchor);
         if target > 1 {
-            if let Some(selected) = select_preferred_conn(&self.conns, &flags) {
+            if let Some(selected) = select_preferred_conn(&self.conns, &flags, &anchor) {
                 if selected.is_manual() {
                     return selected.get_stats().latency_us > 0;
                 }

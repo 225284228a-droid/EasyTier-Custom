@@ -40,12 +40,12 @@ use std::time::Duration;
 
 mod scheduling;
 
-#[cfg(test)]
-use scheduling::{LaneModel, conn_latency_sort_key, preferred_conn_sort_key};
 use scheduling::{
-    ParallelSendState, PeerConnCloseEvent, SendPlanCache, reconcile_parallel_anchor,
+    AnchorView, ParallelSendState, PeerConnCloseEvent, SendPlanCache, reconcile_parallel_anchor,
     reconcile_peer_connections, select_preferred_conn,
 };
+#[cfg(test)]
+use scheduling::{LaneModel, conn_latency_sort_key, preferred_conn_sort_key};
 
 type ArcPeerConn = Arc<PeerConn>;
 type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
@@ -155,10 +155,12 @@ impl Peer {
 
                             let removed_conn = {
                                 let _lifecycle = conn_lifecycle_copy.lock().await;
+                                let anchor =
+                                    AnchorView::of(&parallel_policy_copy, &parallel_send_copy);
                                 let _update_guard = default_conn_update_lock_copy.lock();
                                 // Cleanup is conditional until the actual removal: a newer
                                 // preference or failed replacement must retain the fallback.
-                                let Some(conn_id) = ret.removable_id(&conns_copy, &context_copy.flags(), negotiated_disguise_copy.load()) else { continue };
+                                let Some(conn_id) = ret.removable_id(&conns_copy, &context_copy.flags(), negotiated_disguise_copy.load(), &anchor) else { continue };
                                 let removed_conn = conns_copy.remove(&conn_id);
                                 if let Some((_, conn)) = removed_conn.as_ref() {
                                     send_plan_copy.invalidate();
@@ -223,7 +225,6 @@ impl Peer {
             let mut ticks = 0u32;
             loop {
                 crate::foundation::time::sleep(std::time::Duration::from_millis(250)).await;
-                send_plan_copy.invalidate();
                 reconcile_parallel_anchor(
                     &conns_copy,
                     &parallel_send_maintenance,
@@ -232,7 +233,11 @@ impl Peer {
                     &close_event_sender_copy,
                 )
                 .await;
-                if let Some(conn) = select_preferred_conn(&conns_copy, &context_copy.flags())
+                // After the anchor decision, so the next plan uses it.
+                send_plan_copy.invalidate();
+                let anchor = AnchorView::of(&parallel_policy_copy, &parallel_send_maintenance);
+                if let Some(conn) =
+                    select_preferred_conn(&conns_copy, &context_copy.flags(), &anchor)
                     && super::parallel::remote_offer(&conn.get_conn_info().features).is_some()
                 {
                     let payload = parallel_policy_copy.control_payload(
@@ -260,6 +265,7 @@ impl Peer {
                         &default_conn_update_lock_copy,
                         &close_event_sender_copy,
                         peer_node_id,
+                        &anchor,
                     )
                     .await;
                 }
@@ -371,7 +377,6 @@ impl Peer {
             }
         }
 
-        let mut obsolete_members = Vec::new();
         if super::parallel::remote_offer(&conn_info.features).is_some()
             && let Some(remote_epoch) = super::parallel::tx_epoch(&conn_info.features)
         {
@@ -392,21 +397,14 @@ impl Peer {
                 state.epoch = conn.parallel_tx_epoch();
                 state.sequence = 0;
                 state.flows.clear();
-                if let Some(anchor) = conn.cleanup_policy().shared_connection_key()
-                    && state.pool_anchor.is_none_or(|previous| anchor < previous)
+                // The first bootstrap names a provisional anchor so members
+                // can be admitted at once; the maintenance round decides the
+                // anchor and retires members of a replaced one.
+                if state.pool_anchor.is_none()
+                    && let Some(anchor) = conn.cleanup_policy().shared_connection_key()
                 {
                     state.pool_anchor = Some(anchor);
-                    obsolete_members = self
-                        .conns
-                        .iter()
-                        .filter(|entry| {
-                            entry
-                                .value()
-                                .parallel_member()
-                                .is_some_and(|member| (member.pool_id, member.epoch) != anchor)
-                        })
-                        .map(|entry| *entry.key())
-                        .collect();
+                    state.anchor_since = Some(Instant::now());
                 }
                 self.parallel_receiver.authorize_epoch(remote_epoch);
             }
@@ -427,12 +425,6 @@ impl Peer {
         // Close queue backpressure, callbacks and reconciliation must run after
         // releasing this guard: the close listener needs it to drain the queue.
         drop(lifecycle);
-        for id in obsolete_members {
-            let _ = self
-                .close_event_sender
-                .send(PeerConnCloseEvent::Closed(id))
-                .await;
-        }
 
         let close_event_sender = self.close_event_sender.clone();
         tokio::spawn(async move {
@@ -464,6 +456,7 @@ impl Peer {
             &self.default_conn_update_lock,
             &self.close_event_sender,
             self.peer_node_id,
+            &self.anchor_view(),
         )
         .await;
     }
@@ -480,7 +473,7 @@ impl Peer {
         // confirmed liveness yet. Prefer any other connection, so a freshly admitted
         // hole-punched path cannot steal traffic before its first successful ping.
         let flags = self.context.flags();
-        let selected = select_preferred_conn(&self.conns, &flags);
+        let selected = select_preferred_conn(&self.conns, &flags, &self.anchor_view());
 
         if let Some(conn) = selected.as_ref() {
             self.default_conn.store(Some(conn.clone()));
@@ -629,6 +622,37 @@ impl Peer {
                 && (flags.close_redundant_conns_when_disguised
                     || self.remote_cleanup_requested.load())
         })
+    }
+
+    /// Whether a disconnected manual URL of `scheme` to this peer should stay
+    /// idle. Where parallel transport is allowed, a manual path of the pool's
+    /// protocol is taken back while the pool has room, and a pool retires any
+    /// other manual path whether or not cleanup is enabled. Otherwise a usable
+    /// manual connection makes it redundant.
+    pub(crate) fn manual_url_redundant(&self, scheme: &str) -> bool {
+        let flags = self.context.flags();
+        let anchor = self.anchor_view();
+        let (target, members) = scheduling::parallel_members(&self.conns, &flags, &anchor);
+        if let Some(lead) = members
+            .first()
+            .filter(|lead| lead.is_manual() && lead.parallel_allowed())
+        {
+            let protocol = lead.get_conn_info().tunnel.map(|tunnel| {
+                let protocol = tunnel.tunnel_type.rsplit('-').next().map(str::to_owned);
+                protocol.unwrap_or(tunnel.tunnel_type)
+            });
+            if protocol.as_deref() == Some(scheme) {
+                let paths = members
+                    .iter()
+                    .filter(|conn| conn.parallel_member().is_none())
+                    .count();
+                return paths >= lead.parallel_connection_limit() as usize;
+            }
+            if target > 1 {
+                return true;
+            }
+        }
+        self.has_usable_manual_connection()
     }
 
     pub fn has_directly_connected_conn(&self) -> bool {

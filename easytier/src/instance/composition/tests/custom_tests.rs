@@ -643,6 +643,148 @@ mod native_http3 {
         server.stop().await;
     }
 
+    /// Two manual URLs of one protocol to the same peer: both paths stay in
+    /// the pool and carry data, even when each end asks for one connection;
+    /// members dialed into the pool all use the anchor's URL; and a path
+    /// whose connection closes redials into the pool.
+    #[rstest::rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn native_manual_paths_of_one_protocol_stripe_and_rejoin(
+        #[values("tcp", "http3")] scheme: &str,
+        #[values(1, 4)] count: u32,
+    ) {
+        tokio::time::timeout(Duration::from_secs(90), async {
+            let network = format!("parallel-paths-{}", uuid::Uuid::new_v4());
+            let (server, mut server_packets) = build_parallel_instance(
+                &network,
+                "10.246.0.1/24",
+                vec![
+                    format!("{scheme}://127.0.0.1:0").parse().unwrap(),
+                    format!("{scheme}://127.0.0.1:0").parse().unwrap(),
+                ],
+                false,
+                count,
+                false,
+            );
+            let (client, mut client_packets) =
+                build_parallel_instance(&network, "10.246.0.2/24", Vec::new(), false, count, false);
+            let (a, b) = tokio::join!(server.start(), client.start());
+            a.unwrap();
+            b.unwrap();
+            let urls = server
+                .running_listeners()
+                .into_iter()
+                .filter(|url| url.scheme() == scheme)
+                .collect::<Vec<_>>();
+            assert_eq!(urls.len(), 2, "{:?}", server.running_listeners());
+            for url in &urls {
+                client.add_connector(url.clone()).unwrap();
+            }
+            let target = count.max(2) as usize;
+            let is_member = |conn: &&easytier_proto::core_peer::peer::PeerConnInfo| {
+                conn.features
+                    .iter()
+                    .any(|feature| feature.starts_with("p2p-pool-v1:"))
+            };
+            let remote_url = |conn: &&easytier_proto::core_peer::peer::PeerConnInfo| {
+                conn.tunnel
+                    .as_ref()
+                    .unwrap()
+                    .remote_addr
+                    .as_ref()
+                    .unwrap()
+                    .url
+                    .clone()
+            };
+            let check_pool = |peer: &easytier_core::peers::peer_manager::PeerSnapshot| {
+                let active = peer
+                    .conns
+                    .iter()
+                    .filter(|conn| {
+                        peer.parallel_connections
+                            .active_conn_ids
+                            .contains(&conn.conn_id)
+                    })
+                    .collect::<Vec<_>>();
+                let paths = active
+                    .iter()
+                    .filter(|conn| !is_member(conn))
+                    .map(remote_url)
+                    .collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(paths.len(), 2, "both URLs are paths: {peer:#?}");
+                let expanded = active
+                    .iter()
+                    .filter(|conn| is_member(conn))
+                    .map(remote_url)
+                    .collect::<Vec<_>>();
+                assert_eq!(expanded.len(), target - 2, "{peer:#?}");
+                assert!(
+                    expanded.windows(2).all(|pair| pair[0] == pair[1]),
+                    "members dial the anchor's URL only: {peer:#?}"
+                );
+                active
+                    .iter()
+                    .find(|conn| !is_member(conn))
+                    .unwrap()
+                    .conn_id
+                    .clone()
+            };
+            wait_parallel_members(&client, server.peer_id(), target).await;
+            wait_parallel_members(&server, client.peer_id(), target).await;
+            let observations = Mutex::new(WireObservations::default());
+            transfer_burst(
+                &client,
+                &mut server_packets,
+                "10.246.0.2".parse().unwrap(),
+                "10.246.0.1".parse().unwrap(),
+                &observations,
+            )
+            .await;
+            let peer = wait_parallel_members(&client, server.peer_id(), target).await;
+            for conn in &peer.conns {
+                if peer
+                    .parallel_connections
+                    .active_conn_ids
+                    .contains(&conn.conn_id)
+                {
+                    assert!(
+                        conn.stats.as_ref().unwrap().tx_bytes > 4096,
+                        "member did not carry business data: {conn:?}"
+                    );
+                }
+            }
+            let path = check_pool(&peer);
+            client
+                .close_peer_conn(server.peer_id(), &path.parse().unwrap())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let rejoined = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let peer = wait_parallel_members(&client, server.peer_id(), target).await;
+                    if !peer.parallel_connections.active_conn_ids.contains(&path) {
+                        return peer;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the closed path should redial into the pool");
+            check_pool(&rejoined);
+            wait_parallel_members(&server, client.peer_id(), target).await;
+            let reply = ip_packet(
+                "10.246.0.1".parse().unwrap(),
+                "10.246.0.2".parse().unwrap(),
+                b"paths reply",
+            );
+            deliver_packet(&server, &mut client_packets, &reply).await;
+            client.stop().await;
+            server.stop().await;
+        })
+        .await
+        .expect("manual paths round trip timed out");
+    }
+
     async fn wait_for_connection(
         instance: &NativeCoreInstance,
         peer_id: PeerId,

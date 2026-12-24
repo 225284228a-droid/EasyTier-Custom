@@ -161,6 +161,21 @@ async fn add_connection_sized(
     super::super::parallel::scope_optional(token, work).await
 }
 
+/// Reserves the next slot once both ends have agreed on the pool anchor,
+/// which takes a maintenance round or two after the first connection.
+async fn reserve_slot(peer: &Peer) -> super::super::parallel::ParallelDialReservation {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(reservation) = peer.reserve_parallel_slot() {
+                return reservation;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("pool needs another slot")
+}
+
 async fn make_pool(count: u32, cap: Duration) -> (Arc<Peer>, Arc<Peer>, PacketRecvChanReceiver) {
     let context: ArcPeerContext = Arc::new(ParallelContext::new(count));
     let (left_tx, _left_rx) = create_packet_recv_chan();
@@ -171,10 +186,7 @@ async fn make_pool(count: u32, cap: Duration) -> (Arc<Peer>, Arc<Peer>, PacketRe
         let reservation = if slot == 0 {
             None
         } else {
-            Some(
-                left.reserve_parallel_slot()
-                    .expect("pool needs another slot"),
-            )
+            Some(reserve_slot(&left).await)
         };
         add_connection(
             &left,
@@ -287,9 +299,7 @@ async fn remaining_members_keep_sequence_and_replacement_reuses_vacant_slot() {
     .await
     .unwrap();
     transfer_flow(&left, &mut receiver, 8).await;
-    let reservation = left
-        .reserve_parallel_slot()
-        .expect("vacant slot is refillable");
+    let reservation = reserve_slot(&left).await;
     assert_eq!(reservation.token().slot, 2);
     let context: ArcPeerContext = Arc::new(ParallelContext::new(4));
     add_connection(
@@ -317,7 +327,7 @@ async fn runtime_disable_acknowledges_drains_and_can_reenable() {
         let reservation = if slot == 0 {
             None
         } else {
-            Some(left.reserve_parallel_slot().unwrap())
+            Some(reserve_slot(&left).await)
         };
         add_connection(
             &left,
@@ -359,7 +369,7 @@ async fn runtime_disable_acknowledges_drains_and_can_reenable() {
     .await
     .unwrap();
     for _ in 0..3 {
-        let reservation = left.reserve_parallel_slot().unwrap();
+        let reservation = reserve_slot(&left).await;
         add_connection(
             &left,
             &right,
@@ -446,7 +456,7 @@ async fn capped_pool_releases_one_old_member_before_protocol_migration() {
             let reservation = if slot == 0 {
                 None
             } else {
-                Some(left.reserve_parallel_slot().unwrap())
+                Some(reserve_slot(&left).await)
             };
             add_connection(
                 &left,
@@ -599,7 +609,11 @@ async fn a_stalled_packet_holds_back_only_its_own_flow_across_the_pool() {
     let right = Arc::new(Peer::new(1, right_tx, context.clone()));
     let (release, released) = tokio::sync::watch::channel(false);
     for slot in 0..4 {
-        let reservation = (slot > 0).then(|| left.reserve_parallel_slot().unwrap());
+        let reservation = if slot > 0 {
+            Some(reserve_slot(&left).await)
+        } else {
+            None
+        };
         let token = reservation.as_ref().map(|r| r.token());
         let work = async {
             let (first, second) = create_ring_socket_pair(64);
@@ -791,7 +805,11 @@ async fn a_busy_pool_delivers_every_flow_both_ways() {
     let left = Arc::new(Peer::new(2, left_tx, context.clone()));
     let right = Arc::new(Peer::new(1, right_tx, context.clone()));
     for slot in 0..4 {
-        let reservation = (slot > 0).then(|| left.reserve_parallel_slot().unwrap());
+        let reservation = if slot > 0 {
+            Some(reserve_slot(&left).await)
+        } else {
+            None
+        };
         add_connection_bounded(
             &left,
             &right,

@@ -227,9 +227,9 @@ impl PeerMap {
         peer_id == self.my_peer_id || self.peer_map.contains_key(&peer_id)
     }
 
-    pub(crate) fn has_usable_manual_connection(&self, peer_id: PeerId) -> bool {
+    pub(crate) fn manual_url_redundant(&self, peer_id: PeerId, scheme: &str) -> bool {
         self.get_peer_by_id(peer_id)
-            .is_some_and(|peer| peer.has_usable_manual_connection())
+            .is_some_and(|peer| peer.manual_url_redundant(scheme))
     }
 
     /// Whether the peer already has a connection at least as preferred as

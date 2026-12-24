@@ -416,6 +416,24 @@ async fn dual_peer_agreed_cleanup_works_with_either_endpoint_enabled() {
     }
 }
 
+/// The anchor both ends use once its selection window has passed.
+async fn wait_for_settled_anchor(a: &Peer, b: &Peer) -> (uuid::Uuid, uuid::Uuid) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (left, right) = (a.anchor_view(), b.anchor_view());
+            if left.settled
+                && right.settled
+                && let Some(key) = left.key.filter(|key| right.key == Some(*key))
+            {
+                return key;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both ends should settle on one anchor")
+}
+
 async fn wait_for_single_connection(a: &Peer, b: &Peer) {
     tokio::time::timeout(Duration::from_secs(2), async {
         while a.conns.len() != 1 || b.conns.len() != 1 {
@@ -585,14 +603,21 @@ async fn manual_connections_agree_on_one_winner_without_route_metadata() {
             a.add_peer_conn(a_conn).await.unwrap();
             b.add_peer_conn(b_conn).await.unwrap();
         }
-        let winner = manual_keys.into_iter().min().unwrap().1;
-        // Admission already reconciles connections. A verified manual path can
-        // retire other IDs before this wait, so only the agreed winner must
-        // remain available to prove liveness and complete the cleanup.
+        // Automatic paths may already be retired by a verified manual one, but
+        // manual paths stay until the anchor settles: the deciding end (the
+        // smaller peer ID) picks the faster one, and both ends then keep it.
+        let manual_a: Vec<_> = manual_keys.iter().map(|(_, i)| a_ids[*i]).collect();
+        let manual_b: Vec<_> = manual_keys.iter().map(|(_, i)| b_ids[*i]).collect();
         tokio::join!(
-            wait_until_latency_verified(&a, std::slice::from_ref(&a_ids[winner])),
-            wait_until_latency_verified(&b, std::slice::from_ref(&b_ids[winner]))
+            wait_until_latency_verified(&a, &manual_a),
+            wait_until_latency_verified(&b, &manual_b)
         );
+        let anchor = wait_for_settled_anchor(&a, &b).await;
+        let winner = manual_keys
+            .iter()
+            .find(|(key, _)| *key == anchor)
+            .expect("the anchor is a manual path")
+            .1;
         assert_eq!(a.negotiated_disguise.load(), None);
         assert_eq!(b.negotiated_disguise.load(), None);
         tokio::join!(a.reconcile_connections(), b.reconcile_connections());
@@ -626,6 +651,68 @@ async fn manual_connections_agree_on_one_winner_without_route_metadata() {
             assert!(!b.has_usable_manual_connection());
             assert!(!a.has_connection_at_least_as_preferred("wss"));
         }
+    }
+}
+
+#[tokio::test]
+async fn manual_paths_of_one_protocol_stripe_around_the_faster_anchor() {
+    let context: ArcPeerContext = Arc::new(NoopPeerContext::default().with_flags(Flags {
+        close_redundant_conns_when_disguised: true,
+        ..Default::default()
+    }));
+    let (a_tx, _a_rx) = create_packet_recv_chan();
+    let (b_tx, _b_rx) = create_packet_recv_chan();
+    // `a` is node 1's view of node 2; node 1 has the smaller ID and decides.
+    let a = Peer::new(2, a_tx, context.clone());
+    let b = Peer::new(1, b_tx, context.clone());
+    let mut a_ids = Vec::new();
+    let mut b_ids = Vec::new();
+    let mut keys = Vec::new();
+    for _ in 0..2 {
+        let (a_conn, b_conn) = handshaken_connection_with_origins(
+            context.clone(),
+            context.clone(),
+            "tcp",
+            PeerConnectionOrigin::Manual,
+            PeerConnectionOrigin::Listener,
+            true,
+            None,
+        )
+        .await;
+        keys.push(a_conn.cleanup_policy().shared_connection_key().unwrap());
+        a_ids.push(a_conn.get_conn_id());
+        b_ids.push(b_conn.get_conn_id());
+        a.add_peer_conn(a_conn).await.unwrap();
+        b.add_peer_conn(b_conn).await.unwrap();
+    }
+    // As the deciding end measures them, the first path is the slower one.
+    for (id, latency_us) in [(a_ids[0], 50_000), (a_ids[1], 1_000)] {
+        for _ in 0..15 {
+            a.conns
+                .get(&id)
+                .unwrap()
+                .record_latency_for_test(latency_us);
+        }
+    }
+    tokio::join!(
+        wait_until_latency_verified(&a, &a_ids),
+        wait_until_latency_verified(&b, &b_ids)
+    );
+    assert_eq!(wait_for_settled_anchor(&a, &b).await, keys[1]);
+    tokio::join!(a.reconcile_connections(), b.reconcile_connections());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for (peer, ids) in [(&a, &a_ids), (&b, &b_ids)] {
+        // Both paths stay and stripe although each end asked for one
+        // connection; the faster path leads and is the one expanded.
+        let status = peer.parallel_connection_status();
+        assert_eq!(status.target, 2, "{status:?}");
+        assert_eq!(status.active_conn_ids.len(), 2, "{status:?}");
+        assert!(ids.iter().all(|id| peer.conns.contains_key(id)));
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), ids[1]);
+        // A disconnected URL of the pool's protocol rejoins it; one of
+        // another protocol waits as a fallback.
+        assert!(!peer.manual_url_redundant("tcp"));
+        assert!(peer.manual_url_redundant("wss"));
     }
 }
 
