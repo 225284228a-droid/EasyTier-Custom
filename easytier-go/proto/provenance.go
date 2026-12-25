@@ -3,6 +3,6 @@
 package proto
 
 const (
-	EasyTierCommit = "7e328bbc1b27c0e5527ec23d1aad0d9dd48c513d"
+	EasyTierCommit = "adb5e3f4f66d45809f4c30c475ccda913eae5e8f"
 	SchemaSHA256   = "dffb6255702786ca1b7ac0f2b69eb53112777f3798377faab016e39f72cbdb9b"
 )
