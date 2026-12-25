@@ -121,6 +121,39 @@ const stateLabel = (member: NetworkMember) => {
 };
 const lastSeen = (member: NetworkMember) => member.device.last_seen?.replace('T', ' ').slice(0, 16) || '—';
 
+// --- removing a permanent member from this network ---
+
+const removeTarget = ref<NetworkMember | null>(null);
+const removeVisible = ref(false);
+const removing = ref(false);
+const openRemove = (member: NetworkMember) => {
+    removeTarget.value = member;
+    removeVisible.value = true;
+};
+const removeMember = async () => {
+    const member = removeTarget.value;
+    if (!member || removing.value) return;
+    removing.value = true;
+    try {
+        const result = await api.remove_mesh_member(networkName.value, member.device.machine_id, member.instanceId);
+        removeVisible.value = false;
+        removeTarget.value = null;
+        selectedKeys.value = selectedKeys.value.filter(key => key !== member.key);
+        toast.add({
+            severity: result.status === 'pending' ? 'info' : 'success',
+            summary: t('web.mesh_network.remove_member'),
+            detail: t(result.status === 'pending' ? 'web.mesh_network.remove_member_pending' : 'web.mesh_network.remove_member_done',
+                { device: memberName(member) }),
+            life: result.status === 'pending' ? 5000 : 3000,
+        });
+        await reload();
+    } catch (error) {
+        toast.add({ severity: 'error', summary: t('web.mesh_network.remove_member'), detail: failureMessage(error), life: 5000 });
+    } finally {
+        removing.value = false;
+    }
+};
+
 // --- adding devices: they join with the core settings and the preset ---
 
 const joinVisible = ref(false);
@@ -220,6 +253,7 @@ const candidateName = (deviceId: string) => {
                     <div class="entity-actions">
                         <Button icon="pi pi-chart-line" :label="t('web.mesh_network.status')" text size="small" severity="secondary" @click="openStatus(member)" />
                         <Button icon="pi pi-pencil" :label="t('web.console.edit')" :aria-label="t('web.mesh_network.edit_config')" text size="small" severity="secondary" @click="openEditor(member)" />
+                        <Button v-if="centralEnabled && !member.credential" icon="pi pi-trash" :label="t('web.mesh_network.remove_member')" text size="small" severity="danger" @click="openRemove(member)" />
                     </div>
                 </footer>
             </article>
@@ -250,6 +284,7 @@ const candidateName = (deviceId: string) => {
                     <div class="flex items-center gap-1">
                         <Button icon="pi pi-chart-line" :label="t('web.mesh_network.status')" text size="small" severity="secondary" @click="openStatus(data)" />
                         <Button icon="pi pi-pencil" :label="t('web.mesh_network.edit_config')" text size="small" severity="secondary" @click="openEditor(data)" />
+                        <Button v-if="centralEnabled && !data.credential" icon="pi pi-trash" :label="t('web.mesh_network.remove_member')" text size="small" severity="danger" @click="openRemove(data)" />
                     </div>
                 </template>
             </Column>
@@ -307,6 +342,14 @@ const candidateName = (deviceId: string) => {
             <Button :label="t('web.common.cancel')" icon="pi pi-times" text severity="secondary" @click="joinVisible = false" />
             <Button :label="t('web.mesh_network.add_device_confirm', { count: joinSelected.length })" icon="pi pi-check" :loading="joining"
                 :disabled="!joinSelected.length" @click="join" />
+        </template>
+    </Dialog>
+
+    <Dialog v-model:visible="removeVisible" modal class="console-dialog" :header="t('web.mesh_network.remove_member')" :style="{ width: '32rem', maxWidth: 'calc(100vw - 32px)' }">
+        <p class="text-sm m-0">{{ removeTarget ? t('web.mesh_network.remove_member_confirm', { device: memberName(removeTarget), network: networkName }) : '' }}</p>
+        <template #footer>
+            <Button :label="t('web.common.cancel')" icon="pi pi-times" text severity="secondary" :disabled="removing" @click="removeVisible = false" />
+            <Button :label="t('web.mesh_network.remove_member')" icon="pi pi-trash" severity="danger" :loading="removing" @click="removeMember" />
         </template>
     </Dialog>
 </template>

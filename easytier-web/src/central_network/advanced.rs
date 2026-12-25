@@ -241,6 +241,18 @@ pub fn then(earlier: &AdvancedChange, later: &AdvancedChange) -> AdvancedChange 
     combined
 }
 
+/// The values a member is expected to hold once a pending edit applies.
+/// Only advanced fields are overlaid; the network ACL has its own view.
+pub fn expected(current: &AdvancedValues, change: &AdvancedChange) -> AdvancedValues {
+    let mut values = current.clone();
+    for (field, value) in change {
+        if FIELDS.contains(&field.as_str()) {
+            values.insert(field.clone(), value.clone());
+        }
+    }
+    values
+}
+
 /// Apply `values` to a new configuration, leaving out fields the node cannot
 /// store.
 pub fn apply_to(
@@ -393,6 +405,33 @@ mod tests {
         assert_eq!(
             then(&first, &second),
             change(&[("lazy_p2p", json!(true)), ("mtu", json!(1100))])
+        );
+    }
+
+    #[test]
+    fn expected_values_overlay_pending_edits_and_keep_the_rest() {
+        let current: AdvancedValues = [
+            ("mtu", json!(1300)),
+            ("disable_p2p", json!(false)),
+            ("latency_first", Value::Null),
+            (NETWORK_ACL, Value::Null),
+        ]
+        .into_iter()
+        .map(|(field, value)| (field.to_owned(), value))
+        .collect();
+        let edit = change(&[
+            ("latency_first", json!(true)),
+            ("mtu", Value::Null),
+            (NETWORK_ACL, json!({"rules": []})),
+        ]);
+        let values = expected(&current, &edit);
+        assert_eq!(values["latency_first"], json!(true));
+        assert_eq!(values["mtu"], Value::Null);
+        assert_eq!(values["disable_p2p"], json!(false));
+        assert_eq!(
+            values[NETWORK_ACL],
+            Value::Null,
+            "the network ACL is not an advanced field"
         );
     }
 }

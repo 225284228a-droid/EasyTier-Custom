@@ -452,6 +452,23 @@ impl CentralNetworkApi {
         Ok(Json(ApplyCoreJsonResp { results }))
     }
 
+    async fn remove_mesh_member(
+        auth: AuthSession,
+        Extension(service): Service,
+        Path((network_name, device_id, instance_id)): Path<(String, Uuid, Uuid)>,
+    ) -> Result<Json<MemberSyncResult>, HttpHandleError> {
+        service
+            .remove_mesh_member(
+                authed_user_id(&auth).await?,
+                &network_name,
+                device_id,
+                instance_id,
+            )
+            .await
+            .map(Json)
+            .map_err(convert_error)
+    }
+
     async fn get_mesh_network_acl(
         auth: AuthSession,
         Extension(service): Service,
@@ -533,6 +550,10 @@ impl CentralNetworkApi {
             .route(
                 "/api/v1/mesh/networks/{network-name}/join",
                 post(Self::join_mesh_devices),
+            )
+            .route(
+                "/api/v1/mesh/networks/{network-name}/members/{device-id}/{instance-id}",
+                delete(Self::remove_mesh_member),
             )
             .route(
                 "/api/v1/mesh/networks/{network-name}/acl",

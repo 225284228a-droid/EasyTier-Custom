@@ -633,6 +633,47 @@ impl Db {
     }
 }
 
+impl Db {
+    /// Remove the console-stored configurations of these instances,
+    /// whatever source wrote them.
+    pub async fn delete_stored_network_configs(
+        &self,
+        (user_id, device_id): (UserIdInDb, Uuid),
+        network_inst_ids: &[Uuid],
+    ) -> Result<(), DbErr> {
+        let mut transaction = self
+            .db
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sqlx_db_error)?;
+        let mut deleted_web_config = false;
+        for instance_id in network_inst_ids {
+            deleted_web_config |=
+                read_config_source(&mut transaction, user_id, device_id, *instance_id)
+                    .await?
+                    .as_deref()
+                    == Some(ConfigSource::Web.as_str());
+            sqlx::query(
+                r#"
+                DELETE FROM user_running_network_configs
+                WHERE user_id = ? AND device_id = ? AND network_instance_id = ?
+                "#,
+            )
+            .bind(user_id)
+            .bind(device_id.to_string())
+            .bind(instance_id.to_string())
+            .execute(&mut *transaction)
+            .await
+            .map_err(sqlx_db_error)?;
+        }
+        if deleted_web_config {
+            clear_managed_config_revision(&mut transaction, user_id, device_id).await?;
+        }
+        transaction.commit().await.map_err(sqlx_db_error)?;
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Storage<(UserIdInDb, Uuid), user_running_network_configs::Model, DbErr> for Db {
     async fn insert_or_update_user_network_config(
@@ -674,36 +715,8 @@ impl Storage<(UserIdInDb, Uuid), user_running_network_configs::Model, DbErr> for
         (user_id, device_id): (UserIdInDb, Uuid),
         network_inst_ids: &[Uuid],
     ) -> Result<(), DbErr> {
-        let mut transaction = self
-            .db
-            .begin_with("BEGIN IMMEDIATE")
+        self.delete_stored_network_configs((user_id, device_id), network_inst_ids)
             .await
-            .map_err(sqlx_db_error)?;
-        let mut deleted_web_config = false;
-        for instance_id in network_inst_ids {
-            deleted_web_config |=
-                read_config_source(&mut transaction, user_id, device_id, *instance_id)
-                    .await?
-                    .as_deref()
-                    == Some(ConfigSource::Web.as_str());
-            sqlx::query(
-                r#"
-                DELETE FROM user_running_network_configs
-                WHERE user_id = ? AND device_id = ? AND network_instance_id = ?
-                "#,
-            )
-            .bind(user_id)
-            .bind(device_id.to_string())
-            .bind(instance_id.to_string())
-            .execute(&mut *transaction)
-            .await
-            .map_err(sqlx_db_error)?;
-        }
-        if deleted_web_config {
-            clear_managed_config_revision(&mut transaction, user_id, device_id).await?;
-        }
-        transaction.commit().await.map_err(sqlx_db_error)?;
-        Ok(())
     }
 
     async fn update_network_config_state(

@@ -12,7 +12,8 @@ const { t } = useI18n();
 const toast = useToast();
 const { api, networkName, network, reload } = useMeshNetwork();
 
-// What each permanent member held when the console last saw it.
+// Each permanent member's expected advanced settings: what it will hold once
+// pending edits are applied, offline members included.
 const members = ref<MeshMember[]>();
 const load = async () => {
     try {

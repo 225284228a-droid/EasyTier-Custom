@@ -1248,6 +1248,7 @@ impl CentralNetworkService {
                 }
             }
         }
+        mesh_network::replay_removals(&self.db, &self.client_manager, user_id).await;
         core_sync::observe_user(&self.db, &self.client_manager, user_id).await;
         core_sync::replay_user(&self.db, &self.client_manager, user_id).await;
         mesh_network::replay_user(&self.db, &self.client_manager, user_id).await;

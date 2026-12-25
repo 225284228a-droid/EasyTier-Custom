@@ -24,6 +24,7 @@ use easytier::{
         },
         common::SecureModeConfig,
     },
+    rpc_service::remote_client::RemoteClientManager as _,
 };
 use easytier_core::management::remote_client::Storage as _;
 use serde::{Deserialize, Serialize};
@@ -947,6 +948,162 @@ pub(crate) async fn pause_members(
     db.delete_mesh_network(user_id, network_name).await?;
     core_sync::observe_user(db, manager, user_id).await;
     Ok(results)
+}
+
+/// Remove one permanent member from `network_name` by deleting its network
+/// configuration on the device. Online members are deleted now; offline
+/// local-config members get a one-shot deletion when they next connect.
+pub(crate) async fn remove_member(
+    db: &Db,
+    manager: &ClientManager,
+    user_id: UserIdInDb,
+    network_name: &str,
+    device_id: Uuid,
+    instance_id: &str,
+) -> anyhow::Result<MemberSyncResult> {
+    let member = db
+        .list_mesh_observations(user_id, Some(network_name))
+        .await?
+        .into_iter()
+        .find(|member| {
+            member.device_id == device_id.to_string() && member.instance_id == instance_id
+        })
+        .ok_or_else(|| anyhow::anyhow!("network member not found"))?;
+    anyhow::ensure!(
+        !member.credential,
+        "temporary members are removed through their credentials"
+    );
+    let instance_uuid =
+        Uuid::parse_str(instance_id).map_err(|_| anyhow::anyhow!("invalid member instance id"))?;
+    let mut queue_removal = false;
+    let status = if manager.supports_local_configs(&(user_id, device_id)).await {
+        let view = manager
+            .local_configs(user_id, device_id)
+            .await
+            .ok()
+            .flatten()
+            .filter(|view| view.online && !view.stale);
+        if let Some(view) = view {
+            if core_sync::instance_entry(&view, instance_id).is_some() {
+                manager
+                    .handle_remove_network_instances((user_id, device_id), vec![instance_uuid])
+                    .await
+                    .map_err(|error| {
+                        anyhow::anyhow!("failed to delete device configuration: {error}")
+                    })?;
+                MemberSyncStatus::Saved
+            } else {
+                MemberSyncStatus::Unchanged
+            }
+        } else {
+            queue_removal = true;
+            MemberSyncStatus::Pending
+        }
+    } else {
+        if manager
+            .get_session_by_machine_id(user_id, &device_id)
+            .is_some()
+        {
+            manager
+                .handle_remove_network_instances((user_id, device_id), vec![instance_uuid])
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("failed to delete device configuration: {error}")
+                })?;
+            MemberSyncStatus::Saved
+        } else {
+            db.delete_stored_network_configs((user_id, device_id), &[instance_uuid])
+                .await?;
+            manager
+                .invalidate_applied_config_revision(user_id, device_id)
+                .await;
+            MemberSyncStatus::Pending
+        }
+    };
+    db.delete_mesh_observation(user_id, &member.device_id, &member.instance_id)
+        .await?;
+    db.delete_mesh_core_replay(user_id, &member.device_id, &member.instance_id)
+        .await?;
+    db.delete_mesh_advanced_replay(user_id, &member.device_id, &member.instance_id)
+        .await?;
+    db.set_mesh_pause_replay(user_id, &member.device_id, &member.instance_id, false)
+        .await?;
+    db.set_mesh_lock(user_id, &member.device_id, &member.instance_id, false)
+        .await?;
+    db.delete_mesh_credential_delivery(user_id, &member.device_id, &member.instance_id)
+        .await?;
+    db.set_mesh_remove_replay(
+        user_id,
+        &member.device_id,
+        &member.instance_id,
+        queue_removal,
+    )
+    .await?;
+    Ok(sync_result(&member, status, None))
+}
+
+/// Delete the configurations of members removed while their local-config
+/// device was offline; each is tried once the device is online and readable.
+pub(crate) async fn replay_removals(db: &Db, manager: &ClientManager, user_id: UserIdInDb) {
+    let result = async {
+        for (device, instance) in db.list_mesh_remove_replays(user_id).await? {
+            let Ok(device_id) = Uuid::parse_str(&device) else {
+                db.set_mesh_remove_replay(user_id, &device, &instance, false)
+                    .await?;
+                continue;
+            };
+            let Ok(instance_uuid) = Uuid::parse_str(&instance) else {
+                db.set_mesh_remove_replay(user_id, &device, &instance, false)
+                    .await?;
+                continue;
+            };
+            if !manager
+                .supports_local_configs(&(user_id, device_id))
+                .await
+            {
+                db.delete_stored_network_configs((user_id, device_id), &[instance_uuid])
+                    .await?;
+                manager
+                    .invalidate_applied_config_revision(user_id, device_id)
+                    .await;
+                db.set_mesh_remove_replay(user_id, &device, &instance, false)
+                    .await?;
+                continue;
+            }
+            let Some(view) = manager
+                .local_configs(user_id, device_id)
+                .await
+                .ok()
+                .flatten()
+                .filter(|view| view.online && !view.stale)
+            else {
+                continue;
+            };
+            if core_sync::instance_entry(&view, &instance).is_none() {
+                db.set_mesh_remove_replay(user_id, &device, &instance, false)
+                    .await?;
+                continue;
+            }
+            match manager
+                .handle_remove_network_instances((user_id, device_id), vec![instance_uuid])
+                .await
+            {
+                Ok(()) => {
+                    db.set_mesh_remove_replay(user_id, &device, &instance, false)
+                        .await?;
+                    tracing::info!(user_id, %device_id, instance, "removed offline member configuration");
+                }
+                Err(error) => {
+                    tracing::warn!(user_id, %device_id, instance, %error, "missed member removal was not applied");
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(user_id, %error, "offline member removals will be retried");
+    }
 }
 
 #[cfg(test)]

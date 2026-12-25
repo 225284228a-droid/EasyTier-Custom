@@ -226,7 +226,7 @@ export interface MeshMember {
     credential: boolean;
     /** Batch edits from this console leave its advanced settings and access control alone. */
     locked?: boolean;
-    /** The advanced settings it held when last seen. */
+    /** Its expected advanced settings: what it will hold once pending edits are applied, offline members included. */
     advanced?: MeshAdvancedValues;
     /** Its static address with the prefix; DHCP members have none. */
     virtual_ipv4?: string | null;
@@ -244,7 +244,11 @@ export interface MeshCoreSettings {
     virtual_ipv4?: string | null;
 }
 
-/** Advanced settings by field; null leaves a setting at the core's default. */
+/**
+ * Advanced settings by field; null leaves a setting at the core's default.
+ * On a member view these are its expected values: what it holds once
+ * pending edits are applied, offline members included.
+ */
 export type MeshAdvancedValues = Record<string, boolean | number | string | null>;
 
 export type MeshAclAction = 'allow' | 'deny';
@@ -608,6 +612,16 @@ export class ApiClient {
     public async join_mesh_devices(network_name: string, devices: string[]): Promise<MeshJoinResult[]> {
         const response = await this.client.post<any, { results: MeshJoinResult[] }>(`/mesh/networks/${encodeURIComponent(network_name)}/join`, { devices });
         return response.results;
+    }
+
+    /**
+     * Remove one permanent member from one network. The configuration is
+     * deleted at once when the device is online (or has none); an offline
+     * device's console record is removed now and its configuration is deleted
+     * when it next connects.
+     */
+    public async remove_mesh_member(network_name: string, device_id: string, instance_id: string): Promise<MeshSyncResult> {
+        return await this.client.delete<any, MeshSyncResult>(`/mesh/networks/${encodeURIComponent(network_name)}/members/${device_id}/${instance_id}`);
     }
 
     /** Write the touched advanced settings to every unlocked member. */

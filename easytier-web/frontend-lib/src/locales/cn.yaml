@@ -835,7 +835,7 @@ web:
     delete_hint: 删除控制台保存的预下发配置、临时设备和凭证。成员设备上的配置会保留但全部暂停，离线成员在下次上线时暂停。
     delete_confirm: 删除网络 {name}？成员设备上的配置会保留并暂停，临时设备会被移除。
     delete_done: '{count} 个成员已暂停或将在上线时暂停，{failed} 个失败'
-    advanced_hint: 只会写入你改动过的设置，没动过的设置保持每个成员各自的值。已锁定的成员会被跳过；离线成员在下次上线时补发一次，期间在设备上手动改过的也会被覆盖，只有其他控制台更晚的修改会保留。每项下方是当前成员的取值分布。
+    advanced_hint: 只会写入你改动过的设置，没动过的设置保持每个成员各自的值。已锁定的成员会被跳过；离线成员在下次上线时补发一次，期间在设备上手动改过的也会被覆盖，只有其他控制台更晚的修改会保留。每项下方是应用待补发修改后各成员的预期取值分布（含离线成员）。
     apply_advanced: 应用 {count} 项到 {members} 个成员
     locked_skipped: '{count} 个已锁定，跳过'
     parameters: 传输参数
@@ -884,6 +884,10 @@ web:
     add_device_hint: 选中的设备会按网络的核心设置和预下发配置创建一份配置并启动；已经是成员的设备不会被修改。
     add_device_confirm: 加入 {count} 台设备
     no_candidate_devices: 没有可加入的在线设备
+    remove_member: 移除设备
+    remove_member_confirm: 确定将 {device} 从网络 {network} 移除？这会删除该设备上此网络的配置文件；离线设备会在下次上线时删除。
+    remove_member_done: 已将 {device} 移出网络
+    remove_member_pending: 已将 {device} 从控制台移除；其网络配置将在设备下次上线时删除。
     temporary_settings: 接入设置
     temporary_settings_hint: 只影响临时设备。网络名称、密码和安全模式跟随网络设置。
     temporary_empty: 还没有临时设备

@@ -101,11 +101,11 @@ const openEditor = (device: Utils.DeviceInfo) => {
 const deleteVisible = ref(false);
 const deleting = ref(false);
 const deleteTarget = ref<Utils.DeviceInfo | null>(null);
-const deleteAlsoBlock = ref(true);
+const deleteAlsoBlock = ref(false);
 
 const handleDeleteDevice = (device: Utils.DeviceInfo) => {
     deleteTarget.value = device;
-    deleteAlsoBlock.value = true;
+    deleteAlsoBlock.value = false;
     deleteVisible.value = true;
 };
 

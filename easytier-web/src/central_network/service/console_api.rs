@@ -68,7 +68,7 @@ pub struct MeshMemberInfo {
     /// This console's batch edits leave its advanced settings and running
     /// state alone.
     pub locked: bool,
-    /// The advanced settings it held when last seen.
+    /// The advanced settings it is expected to hold after pending edits apply.
     pub advanced: AdvancedValues,
     /// Its static address with the prefix; DHCP members have none.
     pub virtual_ipv4: Option<String>,
@@ -333,6 +333,32 @@ impl CentralNetworkService {
         .map_err(invalid)
     }
 
+    /// Remove one permanent member from a network by deleting its
+    /// configuration on the device; an offline local-config device's copy is
+    /// deleted when it next connects.
+    pub async fn remove_mesh_member(
+        &self,
+        user_id: UserIdInDb,
+        network_name: &str,
+        device_id: Uuid,
+        instance_id: Uuid,
+    ) -> Result<MemberSyncResult, CentralNetworkServiceError> {
+        let _mutation = self.lock_mutations(user_id).await;
+        core_sync::observe_user(&self.db, &self.client_manager, user_id).await;
+        let result = mesh_network::remove_member(
+            &self.db,
+            &self.client_manager,
+            user_id,
+            network_name,
+            device_id,
+            &instance_id.to_string(),
+        )
+        .await
+        .map_err(invalid)?;
+        self.publish_user(user_id).await;
+        Ok(result)
+    }
+
     /// The network's access control, rebuilt from what its members hold.
     pub async fn get_mesh_network_acl(
         &self,
@@ -510,6 +536,22 @@ impl CentralNetworkService {
         &self,
         user_id: UserIdInDb,
     ) -> Result<Vec<MeshMemberInfo>, CentralNetworkServiceError> {
+        let advanced_replays: std::collections::HashMap<_, _> = self
+            .db
+            .list_mesh_advanced_replays(user_id)
+            .await?
+            .into_iter()
+            .filter_map(|replay| {
+                serde_json::from_str::<AdvancedChange>(&replay.change)
+                    .ok()
+                    .map(|change| {
+                        (
+                            (replay.device_id, replay.instance_id),
+                            (replay.target_sync_at, change),
+                        )
+                    })
+            })
+            .collect();
         let mut pending: std::collections::HashSet<_> = self
             .db
             .list_mesh_core_replays(user_id)
@@ -517,13 +559,8 @@ impl CentralNetworkService {
             .into_iter()
             .map(|replay| (replay.device_id, replay.instance_id))
             .collect();
-        pending.extend(
-            self.db
-                .list_mesh_advanced_replays(user_id)
-                .await?
-                .into_iter()
-                .map(|replay| (replay.device_id, replay.instance_id)),
-        );
+        pending.extend(advanced_replays.keys().cloned());
+        pending.extend(self.db.list_mesh_remove_replays(user_id).await?);
         pending.extend(self.db.list_mesh_pause_replays(user_id).await?);
         let locked: std::collections::HashSet<_> = self
             .db
@@ -545,13 +582,31 @@ impl CentralNetworkService {
             .into_iter()
             .map(|member| {
                 let core = serde_json::from_str::<CoreSettings>(&member.core).ok();
+                let observed =
+                    serde_json::from_str::<AdvancedValues>(&member.advanced).unwrap_or_default();
+                let pending_edit = advanced_replays
+                    .get(&(member.device_id.clone(), member.instance_id.clone()))
+                    .filter(|(target, _)| {
+                        u64::try_from(*target).ok().is_some_and(|target| {
+                            core_sync::replay_applies(
+                                member
+                                    .advanced_sync_at
+                                    .and_then(|stamp| u64::try_from(stamp).ok()),
+                                target,
+                            )
+                        })
+                    });
+                let advanced = match pending_edit {
+                    Some((_, change)) => advanced::expected(&observed, change),
+                    None => observed,
+                };
                 MeshMemberInfo {
                     online: online.contains(&member.device_id),
                     pending: pending
                         .contains(&(member.device_id.clone(), member.instance_id.clone())),
                     locked: locked
                         .contains(&(member.device_id.clone(), member.instance_id.clone())),
-                    advanced: serde_json::from_str(&member.advanced).unwrap_or_default(),
+                    advanced,
                     virtual_ipv4: core.as_ref().and_then(|core| core.virtual_ipv4.clone()),
                     display_name: core.and_then(|core| core.display_name),
                     device_id: member.device_id,

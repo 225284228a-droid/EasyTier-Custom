@@ -134,6 +134,11 @@ smoltcp、绑定物理网卡、系统转发（设备专属），私有模式（�
   后者为准；
 - 官方节点和核心设置一样强制覆盖控制台保存的配置。
 
+`GET /api/v1/mesh/members` 的 `advanced` 返回成员**预期**持有的值：对尚未补发的离线本地配置成员，
+把 `mesh_advanced_replays` 的待应用改动叠加到上次观测值上（仅当该补发仍会应用，即节点时间戳不晚于
+目标时间戳）；官方节点的观测随控制台保存的配置更新。高级设置页因此对离线成员也显示补发应用后的
+预期取值分布，而不是旧的已应用状态。
+
 ## 访问控制（`central_network/network_acl.rs`）
 
 去中心的前提是：任何控制台只看设备就能拼回整张策略，加减成员不需要改其他成员。
@@ -187,6 +192,19 @@ smoltcp、绑定物理网卡、系统转发（设备专属），私有模式（�
 立即暂停，离线的记一条暂停补发（表 `mesh_pause_replays`），下次上线时暂停一次；官方节点
 在控制台保存的配置上标记停止；锁定的成员保持原状。
 
+## 从网络移除设备
+
+成员页的“移除设备”（`DELETE /api/v1/mesh/networks/{network-name}/members/{device-id}/{instance-id}`）
+只把一个永久成员从该网络移除，效果等于删除目标设备上这个网络的配置文件；不删除设备本身，
+也不拉黑设备。同时清理该成员的控制台观测、锁定、待补发记录和本控制台下发过的凭证记录：
+
+- **在线本地配置设备**：立即通过配置管理删除实例文件并停止，返回 `saved`；
+- **离线本地配置设备**：控制台立即移除该成员，记一条删除补发（表 `mesh_remove_replays`）；
+  设备下次上线时在读取观测前删除这个配置文件，返回 `pending`；
+- **官方节点**：在线直接删除实例；离线删除控制台保存的该配置，下次连接按快照校准，返回
+  `pending`（在线为 `saved`）；
+- **临时设备**仍通过凭证页移除（吊销凭证），不使用该接口。
+
 ## 多控制台
 
 一个内核可以同时连多个控制台（`--config-server` 逗号分隔，`easytier/src/core.rs`），这些
@@ -226,4 +244,10 @@ smoltcp、绑定物理网卡、系统转发（设备专属），私有模式（�
   改名跟随记录）、`core_sync` 单元测试。
 - `cargo test -p easytier-core --lib config::`：`network_sync_at`、`advanced_sync_at`、显示名称往返。
 - `cargo test -p easytier-proto`：字段编号清单。
-- 前端：`pnpm --dir easytier-web/frontend test:unit`，`pnpm --dir easytier-web/frontend test:browser`。
+- `advanced::tests::expected_values_overlay_pending_edits_and_keep_the_rest`、`service::custom_tests`
+  （`advanced_edits_skip_locked_members_and_replay_to_offline_ones` 校验离线成员显示预期高级值；
+  `removing_an_offline_local_member_queues_configuration_removal_and_clears_state` 校验立即移除控制台
+  记录、清理锁/补发并记录删除补发；`removing_an_offline_official_member_deletes_its_stored_configuration`
+  校验删除控制台保存配置）。
+- 前端：`pnpm --dir easytier-web/frontend test:unit`，`pnpm --dir easytier-web/frontend test:browser`；
+  `dashboard-api.spec.ts` 覆盖成员移除请求与网络名编码。

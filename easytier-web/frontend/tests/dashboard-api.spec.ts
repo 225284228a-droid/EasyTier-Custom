@@ -180,4 +180,12 @@ describe('dashboard API request limits', () => {
     expect(client.put.mock.calls[0][1].config.hostname).toBe('edited')
     expect(client.put.mock.calls[0][1].config).not.toHaveProperty('p2p_prefer_protocol')
   })
+
+  it('removes one member of one network and encodes the network name', async () => {
+    const api = new ApiClient('http://localhost')
+    const result = { device_id: 'device-1', instance_id: 'instance-1', status: 'pending' }
+    client.delete.mockResolvedValue(result)
+    expect(await api.remove_mesh_member('team/one two', 'device-1', 'instance-1')).toEqual(result)
+    expect(client.delete).toHaveBeenCalledWith('/mesh/networks/team%2Fone%20two/members/device-1/instance-1')
+  })
 })

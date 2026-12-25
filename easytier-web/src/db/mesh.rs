@@ -137,6 +137,24 @@ impl Db {
         .map_err(sqlx_db_error)
     }
 
+    pub(crate) async fn delete_mesh_observation(
+        &self,
+        user_id: UserIdInDb,
+        device_id: &str,
+        instance_id: &str,
+    ) -> Result<(), sea_orm::DbErr> {
+        sqlx::query(
+            "DELETE FROM mesh_observations WHERE user_id = ? AND device_id = ? AND instance_id = ?",
+        )
+        .bind(user_id)
+        .bind(device_id)
+        .bind(instance_id)
+        .execute(&self.db)
+        .await
+        .map_err(sqlx_db_error)?;
+        Ok(())
+    }
+
     pub(crate) async fn list_mesh_core_replays(
         &self,
         user_id: UserIdInDb,
@@ -533,6 +551,63 @@ impl Db {
             .execute(&self.db)
             .await
             .map_err(sqlx_db_error)?;
+        Ok(())
+    }
+
+    /// Members whose configuration should be deleted when their device next
+    /// comes online.
+    pub(crate) async fn list_mesh_remove_replays(
+        &self,
+        user_id: UserIdInDb,
+    ) -> Result<Vec<(String, String)>, sea_orm::DbErr> {
+        sqlx::query_as(
+            "SELECT device_id, instance_id FROM mesh_remove_replays WHERE user_id = ? \
+             ORDER BY device_id, instance_id",
+        )
+        .bind(user_id)
+        .fetch_all(&self.db)
+        .await
+        .map_err(sqlx_db_error)
+    }
+
+    pub(crate) async fn set_mesh_remove_replay(
+        &self,
+        user_id: UserIdInDb,
+        device_id: &str,
+        instance_id: &str,
+        pending: bool,
+    ) -> Result<(), sea_orm::DbErr> {
+        let sql = if pending {
+            "INSERT OR IGNORE INTO mesh_remove_replays \
+             (user_id, device_id, instance_id, create_time) VALUES (?, ?, ?, ?)"
+        } else {
+            "DELETE FROM mesh_remove_replays WHERE user_id = ? AND device_id = ? AND instance_id = ?"
+        };
+        let query = sqlx::query(sql)
+            .bind(user_id)
+            .bind(device_id)
+            .bind(instance_id);
+        let query = if pending { query.bind(now()) } else { query };
+        query.execute(&self.db).await.map_err(sqlx_db_error)?;
+        Ok(())
+    }
+
+    pub(crate) async fn delete_mesh_credential_delivery(
+        &self,
+        user_id: UserIdInDb,
+        device_id: &str,
+        instance_id: &str,
+    ) -> Result<(), sea_orm::DbErr> {
+        sqlx::query(
+            "DELETE FROM mesh_credential_deliveries \
+             WHERE user_id = ? AND device_id = ? AND instance_id = ?",
+        )
+        .bind(user_id)
+        .bind(device_id)
+        .bind(instance_id)
+        .execute(&self.db)
+        .await
+        .map_err(sqlx_db_error)?;
         Ok(())
     }
 }

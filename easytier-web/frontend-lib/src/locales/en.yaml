@@ -835,7 +835,7 @@ web:
     delete_hint: Deletes the preset, temporary devices and credentials the console keeps. Members keep their configurations but are paused; offline members are paused when they next connect.
     delete_confirm: Delete network {name}? Members keep their configurations and are paused; temporary devices are removed.
     delete_done: '{count} member(s) paused or paused when they connect, {failed} failed'
-    advanced_hint: Only the settings you change are written; every other setting keeps each member's own value. Locked members are skipped; offline members receive the change once when they next connect, overwriting edits made on the device meanwhile unless another console changed them later. Below each setting is how current members hold it.
+    advanced_hint: Only the settings you change are written; every other setting keeps each member's own value. Locked members are skipped; offline members receive the change once when they next connect, overwriting edits made on the device meanwhile unless another console changed them later. Below each setting is the distribution of members' expected values once pending edits are applied, offline members included.
     apply_advanced: Apply {count} setting(s) to {members} member(s)
     locked_skipped: '{count} locked, skipped'
     parameters: Transport parameters
@@ -884,6 +884,10 @@ web:
     add_device_hint: Each selected device gets a configuration from the network's core settings and preset, and starts it. Devices that are already members are not changed.
     add_device_confirm: Add {count} device(s)
     no_candidate_devices: No online device can be added
+    remove_member: Remove device
+    remove_member_confirm: Remove {device} from network {network}? This deletes this network's configuration file on the device; offline devices delete it the next time they connect.
+    remove_member_done: Removed {device} from the network
+    remove_member_pending: Removed {device} from the console; its network configuration will be deleted when the device next connects.
     temporary_settings: Access settings
     temporary_settings_hint: These only affect temporary devices. Network name, secret and secure mode follow the network settings.
     temporary_empty: No temporary devices yet

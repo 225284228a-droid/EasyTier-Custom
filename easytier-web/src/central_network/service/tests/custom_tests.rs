@@ -748,6 +748,25 @@ async fn advanced_edits_skip_locked_members_and_replay_to_offline_ones() {
     };
     assert!(member(offline_instance).pending);
     assert!(member(locked_instance).locked);
+    // Offline members show the state expected once their pending edit is
+    // applied: the official copy is updated in console storage, while the
+    // offline local-config member's pending edit is overlaid on its
+    // last-seen values.
+    let advanced = |instance: Uuid| member(instance).advanced.clone();
+    for instance in [official_instance, offline_instance] {
+        let values = advanced(instance);
+        assert_eq!(
+            values.get("latency_first"),
+            Some(&serde_json::json!(true)),
+            "offline member {instance} shows the pending edit"
+        );
+        assert_eq!(values.get("mtu"), Some(&serde_json::json!(1200)));
+    }
+    assert_eq!(
+        advanced(locked_instance).get("latency_first"),
+        Some(&serde_json::json!(false)),
+        "a locked member keeps the values it held"
+    );
 }
 
 #[tokio::test]
@@ -865,6 +884,120 @@ async fn deleting_a_network_pauses_members_and_keeps_their_configs() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn removing_an_offline_local_member_queues_configuration_removal_and_clears_state() {
+    let (service, user_id, _) = service().await;
+    let (device, instance) = offline_revision_member(&service, user_id, "office").await;
+    service
+        .apply_mesh_advanced(
+            user_id,
+            "office",
+            [("mtu".to_owned(), serde_json::json!(1200))]
+                .into_iter()
+                .collect(),
+        )
+        .await
+        .unwrap();
+    service
+        .set_mesh_lock(user_id, device, instance, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .db
+            .list_mesh_advanced_replays(user_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let result = service
+        .remove_mesh_member(user_id, "office", device, instance)
+        .await
+        .unwrap();
+    assert_eq!(result.status, core_sync::MemberSyncStatus::Pending);
+    assert!(
+        service
+            .db
+            .list_mesh_observations(user_id, None)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the member leaves the console at once"
+    );
+    assert!(
+        service
+            .db
+            .list_mesh_advanced_replays(user_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        service
+            .db
+            .list_mesh_locks(user_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        service
+            .db
+            .list_mesh_pause_replays(user_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        service.db.list_mesh_remove_replays(user_id).await.unwrap(),
+        vec![(device.to_string(), instance.to_string())],
+        "the device's configuration is deleted once it next connects"
+    );
+    assert!(service.mesh_members(user_id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn removing_an_offline_official_member_deletes_its_stored_configuration() {
+    use easytier_core::management::remote_client::{ListNetworkProps, Storage as _};
+
+    let (service, user_id, _) = service().await;
+    let (device, instance) = official_member(&service, user_id, "office").await;
+    let result = service
+        .remove_mesh_member(user_id, "office", device, instance)
+        .await
+        .unwrap();
+    assert_eq!(result.status, core_sync::MemberSyncStatus::Pending);
+    assert!(
+        service
+            .db
+            .list_network_configs((user_id, device), ListNetworkProps::All)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the console's stored configuration of the member is deleted"
+    );
+    assert!(
+        service
+            .db
+            .list_mesh_remove_replays(user_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "official nodes hold their configurations in the console"
+    );
+    assert!(
+        service
+            .db
+            .list_mesh_observations(user_id, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(service.mesh_members(user_id).await.unwrap().is_empty());
 }
 
 #[tokio::test]

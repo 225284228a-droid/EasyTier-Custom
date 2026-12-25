@@ -162,7 +162,7 @@ export const UNSUPPORTED = 'unsupported'
 export type AdvancedDistribution = Record<string, Map<string, number>>
 
 export interface AdvancedMemberValues {
-  /** What it held when last seen. */
+  /** The values the distribution counts: its expected settings after pending edits are applied, offline members included. */
   values: MeshAdvancedValues
   /** Capabilities of an online device; an offline one is judged by what it held. */
   capabilities?: readonly string[]
