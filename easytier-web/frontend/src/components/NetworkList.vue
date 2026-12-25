@@ -57,7 +57,7 @@ const protos = NetworkTypes.PEER_PROTOCOLS;
 const listenerProtos = Object.fromEntries(Object.entries(protos).filter(([proto]) => proto !== 'derp'));
 const createVisible = ref(false);
 const creating = ref(false);
-const form = ref({ network_name: '', display_name: '', network_secret: '', no_password: false, secure_mode: false, virtual_subnet: '' });
+const form = ref({ network_name: '', display_name: '', network_secret: '', secure_mode: false, virtual_subnet: '' });
 // Empty leaves DHCP at its default; devices start in the subnet otherwise.
 const subnet = computed(() => parseVirtualSubnet(form.value.virtual_subnet));
 const peers = ref<string[]>([]);
@@ -69,7 +69,7 @@ const nameExists = computed(() => (networks.value ?? []).some(network => network
 const needsDevices = computed(() => !props.centralEnabled);
 
 const openCreate = async () => {
-    form.value = { network_name: '', display_name: '', network_secret: '', no_password: false, secure_mode: false, virtual_subnet: '' };
+    form.value = { network_name: '', display_name: '', network_secret: '', secure_mode: false, virtual_subnet: '' };
     await loadGatewayInfo();
     peers.value = gatewayInfo.value?.enabled && gatewayInfo.value.peer_url ? [gatewayInfo.value.peer_url] : [];
     listeners.value = [...NetworkTypes.DEFAULT_NETWORK_CONFIG().listener_urls];
@@ -88,7 +88,7 @@ const openCreate = async () => {
 
 const createOnDevices = async (name: string) => {
     // A network needs one secret on every device; it is chosen here.
-    const secret = form.value.no_password ? '' : form.value.network_secret.trim() || uuidv4().replace(/-/g, '').slice(0, 16);
+    const secret = form.value.network_secret.trim() || uuidv4().replace(/-/g, '').slice(0, 16);
     const targets = (devices.value ?? []).filter(device => selectedDevices.value.includes(device.machine_id));
     const results = await Promise.allSettled(targets.map(async device => {
         const config = NetworkTypes.DEFAULT_NETWORK_CONFIG();
@@ -115,7 +115,7 @@ const create = async () => {
             const results = await props.api.create_mesh_network({
                 network_name: name,
                 display_name: form.value.display_name.trim() || undefined,
-                network_secret: form.value.no_password ? '' : form.value.network_secret.trim() || undefined,
+                network_secret: form.value.network_secret.trim() || undefined,
                 secure_mode: form.value.secure_mode,
                 preset: { peers: [...peers.value], listeners: [...listeners.value], advanced: {} },
                 virtual_subnet: subnet.value,
@@ -213,14 +213,10 @@ const create = async () => {
                     <label for="create-network-secret">{{ t('web.mesh_network.network_secret') }}</label>
                     <div class="flex flex-col sm:flex-row gap-2">
                         <Password input-id="create-network-secret" v-model="form.network_secret" :placeholder="t('web.mesh_network.secret_generated')"
-                            toggle-mask :feedback="false" fluid class="flex-1 min-w-0" :disabled="creating || form.no_password"
+                            toggle-mask :feedback="false" fluid class="flex-1 min-w-0" :disabled="creating"
                             :input-props="{ autocomplete: 'new-password' }" />
                         <Button :label="t('web.network_list.generate_secret')" icon="pi pi-refresh" severity="secondary" outlined
-                            :disabled="creating || form.no_password" @click="form.network_secret = uuidv4()" />
-                    </div>
-                    <div class="flex items-center gap-2">
-                        <Checkbox input-id="create-no-password" v-model="form.no_password" binary :disabled="creating" />
-                        <label for="create-no-password" class="text-sm">{{ t('web.network_list.no_password') }}</label>
+                            :disabled="creating" @click="form.network_secret = uuidv4()" />
                     </div>
                 </div>
                 <div class="flex items-center gap-2">

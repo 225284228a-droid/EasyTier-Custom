@@ -81,14 +81,9 @@ impl NetworkApi {
             .iter()
             .filter(|route| route.peer_id != 0 && Some(route.peer_id) != local_peer_id)
             .map(|route| {
-                let conn_ips = detail
-                    .peers
-                    .iter()
-                    .filter(|peer| peer.peer_id == route.peer_id)
-                    .flat_map(|peer| &peer.conns)
-                    .filter(|conn| !conn.is_closed)
-                    .filter_map(|conn| Self::conn_remote_ip(conn.tunnel.as_ref()?));
-                let ips = crate::geolocation::public_ips(route.stun_info.as_ref(), conn_ips);
+                // The route carries the peer's self-reported public address.
+                let ips =
+                    crate::geolocation::public_ips(route.stun_info.as_ref(), std::iter::empty());
                 let peer_id = route.peer_id;
                 async move {
                     let ip = *ips.first()?;
@@ -104,27 +99,6 @@ impl NetworkApi {
             .into_iter()
             .flatten()
             .collect()
-    }
-
-    /// The address a connection actually reached. A peer added by domain
-    /// name, typically a public server, only has an IP in the resolved
-    /// address; older nodes do not report one.
-    pub(super) fn conn_remote_ip(
-        tunnel: &easytier::proto::common::TunnelInfo,
-    ) -> Option<std::net::IpAddr> {
-        [&tunnel.resolved_remote_addr, &tunnel.remote_addr]
-            .into_iter()
-            .find_map(|url| Self::url_ip(url.as_ref()?))
-    }
-
-    pub(super) fn url_ip(url: &easytier::proto::common::Url) -> Option<std::net::IpAddr> {
-        match url::Url::parse(&url.url).ok()?.host()? {
-            url::Host::Ipv4(ip) => Some(ip.into()),
-            url::Host::Ipv6(ip) => Some(ip.into()),
-            // Hosts of non-special schemes such as tcp:// and udp:// are
-            // opaque to the URL parser, so an IPv4 address arrives here.
-            url::Host::Domain(host) => host.parse().ok(),
-        }
     }
 
     pub(super) fn node_location_pb(ip: std::net::IpAddr, location: Location) -> NodeLocation {

@@ -113,7 +113,7 @@ fn static_ipv4(config: &NetworkConfig) -> Option<Ipv4Inet> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoreSettings {
     pub network_name: String,
-    /// `None` is a credential identity; `Some("")` a passwordless network.
+    /// `None` is a credential identity; permanent members carry the secret.
     pub network_secret: Option<String>,
     pub secure_mode: bool,
     pub disable_encryption: bool,
@@ -258,8 +258,8 @@ impl CoreChange {
         }
         if let Some(secret) = &self.network_secret {
             anyhow::ensure!(
-                secret.is_empty() || !secret.trim().is_empty(),
-                "network secret must not consist only of whitespace"
+                !secret.trim().is_empty(),
+                "network secret must not be empty"
             );
         }
         if let Some(subnet) = &self.virtual_subnet {
@@ -1170,9 +1170,6 @@ mod tests {
             local_public_key: None,
         });
         assert!(is_credential_member(&temporary));
-        let mut passwordless = temporary.clone();
-        passwordless.network_secret = Some(String::new());
-        assert!(!is_credential_member(&passwordless));
         assert!(!is_credential_member(&config("office", Some("secret"))));
     }
 
@@ -1300,10 +1297,10 @@ mod tests {
             ..Default::default()
         };
         assert!(blank.validate().is_err());
-        let passwordless = CoreChange {
+        let empty_secret = CoreChange {
             network_secret: Some(String::new()),
             ..Default::default()
         };
-        assert!(passwordless.validate().is_ok());
+        assert!(empty_secret.validate().is_err());
     }
 }

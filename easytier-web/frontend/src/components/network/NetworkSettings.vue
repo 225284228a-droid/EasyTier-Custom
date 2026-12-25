@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { v4 as uuidv4 } from 'uuid';
-import { Button, Checkbox, ConfirmDialog, InputSwitch, InputText, Message, Password, Select, Skeleton, Tag, useConfirm, useToast } from 'primevue';
+import { Button, ConfirmDialog, InputSwitch, InputText, Message, Password, Select, Skeleton, Tag, useConfirm, useToast } from 'primevue';
 import { useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import type { MeshCoreChange, MeshMember, MeshSyncResult } from '../../modules/api';
@@ -29,7 +29,6 @@ interface Form {
     display_name: string;
     network_name: string;
     network_secret: string;
-    no_password: boolean;
     secure_mode: boolean;
     disable_encryption: boolean;
     encryption_algorithm: string;
@@ -40,7 +39,6 @@ const formOf = (): Form | undefined => view.value && {
     display_name: view.value.core.display_name ?? '',
     network_name: view.value.core.network_name,
     network_secret: view.value.core.network_secret ?? '',
-    no_password: view.value.core.network_secret === '',
     secure_mode: view.value.core.secure_mode,
     disable_encryption: view.value.core.disable_encryption,
     encryption_algorithm: view.value.core.encryption_algorithm || DEFAULT_ALGORITHM,
@@ -56,7 +54,7 @@ const change = computed<MeshCoreChange>(() => {
     const result: MeshCoreChange = {};
     if (after.display_name.trim() !== before.display_name) result.display_name = after.display_name.trim();
     if (after.network_name.trim() !== before.network_name) result.network_name = after.network_name.trim();
-    const secret = after.no_password ? '' : after.network_secret.trim();
+    const secret = after.network_secret.trim();
     if (secret !== before.network_secret) result.network_secret = secret;
     if (after.secure_mode !== before.secure_mode) result.secure_mode = after.secure_mode;
     if (after.disable_encryption !== before.disable_encryption) result.disable_encryption = after.disable_encryption;
@@ -99,7 +97,7 @@ const subnetPreview = computed(() => {
 const dhcpCount = computed(() => permanentMembers.value.filter(member => !member.virtual_ipv4).length);
 
 const invalid = computed(() => !form.value?.network_name.trim()
-    || (!form.value.no_password && !form.value.network_secret.trim())
+    || !form.value.network_secret.trim()
     || subnetInvalid.value || subnetPreview.value.some(row => row.problem));
 
 const saving = ref(false);
@@ -178,14 +176,10 @@ const deleteNetwork = () => confirm.require({
                 <label for="settings-network-secret">{{ t('web.mesh_network.network_secret') }}</label>
                 <div class="flex flex-col sm:flex-row gap-2">
                     <Password input-id="settings-network-secret" v-model="form.network_secret" toggle-mask :feedback="false" fluid
-                        class="flex-1 min-w-0" :disabled="form.no_password" :invalid="!form.no_password && !form.network_secret.trim()"
+                        class="flex-1 min-w-0" :invalid="!form.network_secret.trim()"
                         :input-props="{ autocomplete: 'new-password' }" />
                     <Button :label="t('web.network_list.generate_secret')" icon="pi pi-refresh" severity="secondary" outlined
-                        :disabled="form.no_password" @click="form.network_secret = uuidv4()" />
-                </div>
-                <div class="flex items-center gap-2">
-                    <Checkbox input-id="settings-no-password" v-model="form.no_password" binary />
-                    <label for="settings-no-password" class="text-sm">{{ t('web.network_list.no_password') }}</label>
+                        @click="form.network_secret = uuidv4()" />
                 </div>
             </div>
             <div class="field-row">

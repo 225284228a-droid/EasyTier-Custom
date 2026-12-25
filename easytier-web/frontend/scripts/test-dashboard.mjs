@@ -129,19 +129,29 @@ async function assertLocalLabelLayout(page, name) {
 
 async function assertTrafficCardWheel(page, canvas, name) {
   const distance = () => canvas.evaluate(element => Number(element.dataset.globeDistance))
+  // Globe labels are pointer-events:none, so move the pointer to their screen
+  // position instead of using locator.hover(), which requires a hit target.
+  const pointerOverLabel = async locator => {
+    const bounds = await locator.evaluate(element => {
+      element.scrollIntoView({ block: 'center', inline: 'center' })
+      return element.getBoundingClientRect().toJSON()
+    })
+    assert.ok(bounds.width > 0 && bounds.height > 0, `${name}: a globe label has a laid-out pointer target`)
+    await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
+  }
   for (const selector of ['.globe-flow-source-stat', '.globe-flow-target-stat',
     '.globe-flow-latency-value', '.globe-flow-source', '.globe-flow-target']) {
     const cardPart = page.locator(`.globe-traffic-label ${selector}`).first()
     await cardPart.waitFor({ state: 'visible' })
     assert.ok(await cardPart.getAttribute('title'), `${name}: ${selector} lost its hover title`)
-    await cardPart.hover()
+    await pointerOverLabel(cardPart)
     const before = await distance()
     const scroll = await page.evaluate(() => scrollY)
     await page.mouse.wheel(0, 40)
     await page.waitForFunction(previous => Number(document.querySelector('.globe-stage canvas')?.dataset.globeDistance) > previous, before)
     const farther = await distance()
     assert.equal(await page.evaluate(() => scrollY), scroll, `${name}: ${selector} zoom-out scrolled the page`)
-    await cardPart.hover()
+    await pointerOverLabel(cardPart)
     await page.mouse.wheel(0, -40)
     await page.waitForFunction(previous => Number(document.querySelector('.globe-stage canvas')?.dataset.globeDistance) < previous, farther)
     assert.equal(await page.evaluate(() => scrollY), scroll, `${name}: ${selector} zoom-in scrolled the page`)

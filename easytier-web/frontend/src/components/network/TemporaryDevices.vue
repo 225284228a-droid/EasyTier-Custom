@@ -302,18 +302,9 @@ const settingsForm = ref({
     virtual_cidr: '',
     secure_mode: false,
 });
-const settingsNoPassword = ref(false);
 // Keep the edit baseline separate from the polled network so unrelated
 // settings changes do not overwrite a secret updated by another session.
 const settingsSecretBaseline = ref('');
-// Clearing an edited secret never removes the password implicitly; only the
-// No password checkbox does. Unchanged legacy whitespace secrets stay valid,
-// but leaving No password needs a real secret.
-const settingsSecretMissing = computed(() =>
-    !settingsNoPassword.value
-    && settingsForm.value.network_secret.trim() === ''
-    && (settingsForm.value.network_secret !== settingsSecretBaseline.value
-        || settingsSecretBaseline.value === ''));
 // Initial nodes in the same model as the GUI config form; an empty list
 // means Standalone.
 const initialNodes = ref<string[]>([]);
@@ -340,7 +331,6 @@ const loadSettingsForm = () => {
         virtual_cidr: network.value.virtual_cidr ?? '',
         secure_mode: network.value.secure_mode ?? false,
     };
-    settingsNoPassword.value = network.value.network_secret === '';
     settingsSecretBaseline.value = network.value.network_secret;
     // Present every networking method as an initial-node list: the gateway
     // URL for gateway networks, the stored peers otherwise.
@@ -367,7 +357,7 @@ const loadSettingsForm = () => {
 };
 
 const saveSettings = async () => {
-    if (savingSettings.value || settingsSecretMissing.value) return;
+    if (savingSettings.value) return;
     savingSettings.value = true;
     try {
         // Keeping exactly the gateway URL as the only initial node preserves
@@ -385,12 +375,7 @@ const saveSettings = async () => {
         };
         const secretWasEdited = settingsForm.value.network_secret !== settingsSecretBaseline.value;
         let secret: string | undefined;
-        if (settingsNoPassword.value) {
-            settingsForm.value.network_secret = '';
-            if (settingsSecretBaseline.value !== '') {
-                secret = '';
-            }
-        } else if (secretWasEdited) {
+        if (secretWasEdited) {
             const trimmedSecret = settingsForm.value.network_secret.trim();
             settingsForm.value.network_secret = trimmedSecret;
             if (trimmedSecret !== settingsSecretBaseline.value) {
@@ -400,7 +385,6 @@ const saveSettings = async () => {
         const updated = await api?.update_network(networkId.value, settings, secret);
         if (updated) {
             settingsForm.value.network_secret = updated.network_secret;
-            settingsNoPassword.value = updated.network_secret === '';
             settingsSecretBaseline.value = updated.network_secret;
         }
         await loadAll();
@@ -1212,7 +1196,7 @@ const switchTab = async (tab: string) => {
                         :placeholder="t('initial_node_placeholder')" />
                 </div>
                 <div class="flex gap-2">
-                    <Button :label="t('web.common.save')" icon="pi pi-check" :loading="savingSettings" :disabled="settingsSecretMissing" @click="saveSettings" />
+                    <Button :label="t('web.common.save')" icon="pi pi-check" :loading="savingSettings" @click="saveSettings" />
                 </div>
             </div>
 

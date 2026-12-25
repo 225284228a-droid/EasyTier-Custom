@@ -329,7 +329,7 @@ export interface MeshNetworkView {
 export interface CreateMeshNetworkRequest {
     network_name: string;
     display_name?: string;
-    /** Unset generates one; an empty string is a passwordless network. */
+    /** Unset generates one; an empty secret is rejected. */
     network_secret?: string;
     secure_mode?: boolean;
     preset?: MeshPreset;

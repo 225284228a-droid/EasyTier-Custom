@@ -18,8 +18,7 @@ use crate::{
 };
 
 use super::{
-    CentralNetworkService, CentralNetworkServiceError, intent_core, invalid,
-    normalize_network_secret, random_secret,
+    CentralNetworkService, CentralNetworkServiceError, intent_core, invalid, random_secret,
 };
 
 /// A network's access control as the console rebuilt it from its members.
@@ -81,7 +80,7 @@ pub struct CreateMeshNetworkReq {
     pub network_name: String,
     #[serde(default)]
     pub display_name: Option<String>,
-    /// Unset generates one; an empty string is a passwordless network.
+    /// Unset generates one; an empty secret is rejected.
     #[serde(default)]
     pub network_secret: Option<String>,
     #[serde(default)]
@@ -196,11 +195,7 @@ impl CentralNetworkService {
     ) -> Result<Vec<JoinResult>, CentralNetworkServiceError> {
         let _mutation = self.lock_mutations(user_id).await;
         let network_name = request.network_name.trim().to_owned();
-        let network_secret = match request.network_secret {
-            Some(secret) if secret.is_empty() => String::new(),
-            Some(secret) => normalize_network_secret(secret)?,
-            None => random_secret(),
-        };
+        let network_secret = request.network_secret.unwrap_or_else(random_secret);
         let core = CoreSettings {
             network_name: network_name.clone(),
             network_secret: Some(network_secret),

@@ -355,7 +355,6 @@ function syncLabelStacks() {
       const element = document.createElement('div')
       element.className = `globe-label-stack globe-${label.kind}-stack`
       element.dataset.stackId = label.stackId
-      element.addEventListener('pointerdown', event => event.stopPropagation())
       const leader = document.createElement('div')
       leader.className = `globe-label-leader globe-${label.kind}-leader`
       stack = { id: label.stackId, kind: label.kind, element, leader, labels: [] }
@@ -956,10 +955,13 @@ onUnmounted(() => {
 .topology-header { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
 .topology-tools { display: flex; flex-shrink: 0; margin-left: auto; }
 .topology-body { display: grid; grid-template-columns: minmax(0, 1fr) 240px; align-items: start; }
-.globe-stage { position: relative; width: 100%; aspect-ratio: 1.618 / 1; min-height: 360px; min-width: 0; background: var(--globe-surface); overflow: hidden; }
+.globe-stage { position: relative; width: 100%; aspect-ratio: 1.618 / 1; min-height: 360px; min-width: 0; background: var(--globe-surface); overflow: hidden; user-select: none; -webkit-user-select: none; }
 .globe-stage :deep(canvas) { display: block; width: 100%; height: 100%; touch-action: none; }
-.globe-labels { position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 1; }
-.globe-labels :deep(.globe-label-stack) { position: absolute; display: flex; flex-direction: column; gap: v-bind('`${LABEL_STACK_GAP}px`'); box-sizing: border-box; pointer-events: auto; }
+.globe-labels { position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 1; user-select: none; -webkit-user-select: none; }
+/* Labels only annotate the globe: they never take pointer input, text
+   selection or drags away from the canvas below. */
+.globe-labels :deep(*) { pointer-events: none; user-select: none; -webkit-user-select: none; }
+.globe-labels :deep(.globe-label-stack) { position: absolute; display: flex; flex-direction: column; gap: v-bind('`${LABEL_STACK_GAP}px`'); box-sizing: border-box; }
 .globe-labels :deep(.globe-node-label), .globe-labels :deep(.globe-traffic-label) {
   position: relative; flex-shrink: 0; align-self: flex-start; padding: 3px 5px; max-width: 220px; box-sizing: border-box;
   border-radius: 3px; background: var(--globe-label-background); color: var(--globe-label-text);
@@ -970,7 +972,7 @@ onUnmounted(() => {
 .globe-labels :deep(.globe-flow-cross) { display: grid; gap: 2px; }
 .globe-labels :deep(.traffic-endpoints) { display: grid; grid-template-columns: minmax(0, 1fr) 22px minmax(0, 1fr); gap: 4px; align-items: center; }
 .globe-labels :deep(.globe-flow-stat) { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: center; font-size: 10px; line-height: 14px; color: var(--globe-stat-text); }
-.globe-labels :deep(.globe-flow-name) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: auto; }
+.globe-labels :deep(.globe-flow-name) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .globe-labels :deep(.globe-flow-source) { text-align: right; }
 .globe-labels :deep(.globe-flow-directions) { text-align: center; font-size: 13px; color: var(--globe-label-text); }
 .globe-labels :deep(.globe-flow-latency) { display: flex; justify-content: center; align-items: center; gap: 4px; padding-top: 2px; border-top: 1px solid var(--globe-label-border); color: var(--globe-muted-text); font-size: 10px; line-height: 13px; }
@@ -978,7 +980,7 @@ onUnmounted(() => {
 .globe-labels :deep(.is-stale) { opacity: 0.55; }
 .globe-labels :deep(.globe-label-leader) { position: absolute; height: 1px; background: var(--globe-leader); transform-origin: left center; }
 .globe-labels :deep(.globe-traffic-leader) { height: 2px; margin-top: -1px; background: var(--globe-traffic-leader); }
-.globe-fallback { position: absolute; inset: 0; display: grid; place-items: center; color: var(--globe-muted-text); padding: 24px; text-align: center; }
+.globe-fallback { position: absolute; inset: 0; display: grid; place-items: center; color: var(--globe-muted-text); padding: 24px; text-align: center; pointer-events: none; user-select: none; -webkit-user-select: none; }
 .managed-dot, .external-dot, .unmanaged-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--globe-managed); }
 .external-dot { background: var(--globe-external); }
 .unmanaged-dot { background: var(--globe-unmanaged); }

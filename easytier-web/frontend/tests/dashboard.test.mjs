@@ -209,6 +209,26 @@ async function refresh(page) {
     await page.getByRole('button', { name: 'Refresh', exact: true }).click();
 }
 
+/**
+ * Move the pointer onto a globe label at its screen coordinates. Globe labels
+ * are pointer-events:none, so Playwright's actionability checks cannot target
+ * them with locator.hover(), even though the user pointer is over them.
+ */
+async function movePointerTo(page, locator) {
+    const bounds = await locator.evaluate(element => {
+        element.scrollIntoView({ block: 'center', inline: 'center' });
+        return element.getBoundingClientRect().toJSON();
+    });
+    assert.ok(bounds.width > 0 && bounds.height > 0, 'a globe label has a laid-out pointer target');
+    const x = bounds.x + bounds.width / 2;
+    const y = bounds.y + bounds.height / 2;
+    const viewport = page.viewportSize();
+    assert.ok(x > 0 && y > 0 && x < viewport.width && y < viewport.height,
+        `the globe label center (${x}, ${y}) is inside the viewport for pointer input`);
+    await page.mouse.move(x, y);
+    return { x, y, bounds };
+}
+
 test('overview uses real counts and recovers from partial refresh failures', async t => {
     const { page, state } = await open(t);
     await page.waitForFunction(() => document.querySelectorAll('.summary-value')[2]?.textContent.trim() === '3');
@@ -517,19 +537,19 @@ test('dashboard globe cards zoom without scrolling and load only complete rows',
     };
     await assertCompleteCards();
     const card = stack.locator('.globe-node-label').first();
-    await card.hover();
+    await movePointerTo(page, card);
     const cardLimitScroll = await scrollY();
     await page.mouse.wheel(0, -300);
     await settleWheel();
     assert.equal(await scrollY(), cardLimitScroll, 'card zoom-in at the minimum does not scroll the page');
     assert.ok(Math.abs(await distance() - minimum) < 1e-6);
-    await card.hover();
+    await movePointerTo(page, card);
     const cardOutScroll = await scrollY();
     await page.mouse.wheel(0, 120);
     await page.waitForFunction(min => Number(document.querySelector('.globe-stage canvas')?.dataset.globeDistance) > min, minimum);
     const cardDistance = await distance();
     assert.equal(await scrollY(), cardOutScroll, 'node card zoom-out does not scroll the page');
-    await card.hover();
+    await movePointerTo(page, card);
     const cardInScroll = await scrollY();
     await page.mouse.wheel(0, -120);
     await page.waitForFunction(before => Number(document.querySelector('.globe-stage canvas')?.dataset.globeDistance) < before, cardDistance);
@@ -555,7 +575,7 @@ test('dashboard globe cards zoom without scrolling and load only complete rows',
         return stack?.children.length === 1 && stack.scrollHeight === stack.clientHeight;
     });
     await assertCompleteCards();
-    await stack.locator('.globe-node-label').hover();
+    await movePointerTo(page, stack.locator('.globe-node-label').first());
     const singleDistance = await distance();
     const singleScroll = await scrollY();
     await page.mouse.wheel(0, 120);
@@ -773,7 +793,7 @@ test('network list defaults to cards and a new network needs only its name', asy
     assert.equal(state.writes.some(write => write.path === '/networks'), false, 'no central record is created');
 });
 
-test('network creation keeps manual secrets, no password and cancelled drafts apart', async t => {
+test('network creation keeps manual secrets and cancelled drafts apart', async t => {
     const { page, state } = await open(t, '/h/networks');
     const dialog = page.getByRole('dialog');
     const secret = page.locator('#create-network-secret');
@@ -788,21 +808,9 @@ test('network creation keeps manual secrets, no password and cancelled drafts ap
     await secret.fill('  shared password  ');
     await dialog.getByRole('button', { name: 'Confirm', exact: true }).click();
     await page.waitForURL('**/networks/view/manual');
-    let created = state.writes.filter(write => write.path === '/mesh/networks').at(-1).payload;
+    const created = state.writes.filter(write => write.path === '/mesh/networks').at(-1).payload;
     assert.equal(created.network_secret, 'shared password');
     assert.equal(created.display_name, 'Manual password');
-
-    await page.goto(`${base}/#/h/networks`);
-    await page.getByRole('button', { name: 'New network', exact: true }).click();
-    await page.locator('#create-network-name').fill('open');
-    await dialog.getByLabel('No password').check();
-    assert.ok(await secret.isDisabled());
-    await page.locator('#create-secure-mode').check();
-    await dialog.getByRole('button', { name: 'Confirm', exact: true }).click();
-    await page.waitForURL('**/networks/view/open');
-    created = state.writes.filter(write => write.path === '/mesh/networks').at(-1).payload;
-    assert.equal(created.network_secret, '');
-    assert.equal(created.secure_mode, true);
 });
 
 for (const noRandomUUID of [false, true]) {

@@ -144,7 +144,7 @@ pub fn compile_with_acl(
                 .map(|subnet| i32::from(subnet.prefix))
                 .or(Some(24));
 
-            let base_config = NetworkConfig {
+            let mut base_config = NetworkConfig {
                 dhcp: Some(address.is_none()),
                 virtual_ipv4: address.map(|address| address.to_string()),
                 network_length,
@@ -154,22 +154,20 @@ pub fn compile_with_acl(
                 } else {
                     Vec::new()
                 },
-                network_secret: (!temporary).then(|| intent.network_secret.clone()),
-                secure_mode: if temporary {
-                    Some(SecureModeConfig {
-                        enabled: true,
-                        local_private_key: credential.map(|item| item.secret.clone()),
-                        ..Default::default()
-                    })
-                } else {
-                    shared.secure_mode.clone()
-                },
                 disable_encryption: intent.disable_encryption.then_some(true),
                 encryption_algorithm: intent.encryption_algorithm.clone(),
                 instance_name: Some(intent.display_name.clone())
                     .filter(|name| !name.trim().is_empty()),
                 ..shared.clone()
             };
+            if let Some(credential) = credential {
+                base_config.network_secret = None;
+                base_config.secure_mode = Some(SecureModeConfig {
+                    enabled: true,
+                    local_private_key: Some(credential.secret.clone()),
+                    ..Default::default()
+                });
+            }
             let mut network_config =
                 apply_member_override(base_config, member.config_override.as_ref());
             if let (Some(credential), Some(acl)) = (credential, network_acl) {
@@ -248,7 +246,7 @@ fn validate_network(intent: &CentralNetworkIntent) -> Result<(), CompileError> {
     if intent.network_name.trim().is_empty() {
         return Err(CompileError::EmptyNetworkName);
     }
-    if intent.mode.has_derp_peer() && intent.network_secret.is_empty() {
+    if intent.network_secret.is_empty() {
         return Err(CompileError::EmptyNetworkSecret);
     }
     compile_mode(&intent.mode)?;
@@ -1007,50 +1005,6 @@ mod tests {
             .find(|member| member.device_id == DEVICE_A.to_string())
             .unwrap();
         assert_eq!(permanent.network_config.acl, None);
-    }
-
-    #[test]
-    fn passwordless_secure_members_preserve_identity_and_grants_after_toml_reload() {
-        use easytier::common::config::{ConfigLoader as _, TomlConfigLoader};
-
-        let mut candidate = intent();
-        candidate.network_secret.clear();
-        let compiled = compile(&candidate).unwrap();
-        for member in compiled.members {
-            let temporary = member.device_id == DEVICE_B.to_string();
-            assert_eq!(
-                member.network_config.network_secret.as_deref(),
-                if temporary { None } else { Some("") }
-            );
-            let config = member.network_config.gen_config().unwrap();
-            let restored = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
-            let restored_identity = restored.get_network_identity();
-            assert_eq!(
-                restored_identity.network_secret,
-                config.get_network_identity().network_secret
-            );
-            assert_eq!(
-                restored_identity.network_secret_digest,
-                config.get_network_identity().network_secret_digest
-            );
-            assert_eq!(restored.get_secure_mode(), config.get_secure_mode());
-            assert_eq!(
-                restored.get_managed_credentials(),
-                config.get_managed_credentials()
-            );
-            let normalized = CoreInstanceConfig::from_toml(&restored).unwrap();
-            assert_eq!(
-                normalized.managed_credentials.len(),
-                if temporary { 0 } else { 2 }
-            );
-            let output = NetworkConfig::new_from_config(&restored).unwrap();
-            assert_eq!(output.network_secret, member.network_config.network_secret);
-            assert_eq!(
-                output.managed_credentials,
-                member.network_config.managed_credentials
-            );
-            assert_eq!(output.secure_mode, config.get_secure_mode());
-        }
     }
 
     #[test]

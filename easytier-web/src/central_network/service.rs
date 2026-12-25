@@ -437,10 +437,7 @@ impl CentralNetworkService {
             .map(str::to_owned)
             .unwrap_or_else(|| generated_network_name(&settings.display_name));
         let mode = mode_from_settings(&settings, self.gateway_config())?;
-        let network_secret = network_secret
-            .map(normalize_network_secret)
-            .transpose()?
-            .unwrap_or_else(random_secret);
+        let network_secret = network_secret.unwrap_or_else(random_secret);
         let intent = CentralNetworkIntent {
             id: Uuid::new_v4(),
             user_id,
@@ -508,11 +505,7 @@ impl CentralNetworkService {
         }
         intent.virtual_cidr = request.settings.virtual_cidr;
         intent.secure_mode = request.settings.secure_mode.unwrap_or(intent.secure_mode);
-        if let Some(secret) = request
-            .network_secret
-            .map(normalize_network_secret)
-            .transpose()?
-        {
+        if let Some(secret) = request.network_secret {
             intent.network_secret = secret;
         }
         let change = core_change(&before, &intent_core(&intent));
@@ -1441,19 +1434,6 @@ fn generated_network_name(display_name: &str) -> String {
     let base = if slug.is_empty() { "net" } else { slug };
     let suffix = OsRng.next_u32();
     format!("{}-{suffix:08x}", base.chars().take(24).collect::<String>())
-}
-
-/// Trims a requested network secret. Only an exact empty string selects a
-/// passwordless network; a whitespace-only secret is rejected so that a
-/// mistyped password never silently removes the network's protection.
-fn normalize_network_secret(secret: String) -> Result<String, CentralNetworkServiceError> {
-    let trimmed = secret.trim();
-    if trimmed.is_empty() && !secret.is_empty() {
-        return Err(CentralNetworkServiceError::Invalid(
-            "network secret must not consist only of whitespace".to_owned(),
-        ));
-    }
-    Ok(trimmed.to_owned())
 }
 
 fn random_secret() -> String {

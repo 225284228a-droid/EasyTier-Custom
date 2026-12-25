@@ -115,39 +115,6 @@ async fn network_annotation_keeps_ipv4_display_when_same_node_ipv6_supplies_city
 }
 
 #[test]
-fn conn_remote_ip_prefers_the_resolved_address_of_a_domain_peer() {
-    let tunnel = |remote: &str, resolved: Option<&str>| easytier::proto::common::TunnelInfo {
-        remote_addr: Some(remote.parse::<url::Url>().unwrap().into()),
-        resolved_remote_addr: resolved.map(|url| url.parse::<url::Url>().unwrap().into()),
-        ..Default::default()
-    };
-    assert_eq!(
-        NetworkApi::conn_remote_ip(&tunnel(
-            "tcp://public.example.com:11010",
-            Some("tcp://203.0.113.7:11010"),
-        )),
-        Some("203.0.113.7".parse().unwrap())
-    );
-    // Inbound connections and older nodes only report the observed address.
-    assert_eq!(
-        NetworkApi::conn_remote_ip(&tunnel("tcp://198.51.100.4:50000", None)),
-        Some("198.51.100.4".parse().unwrap())
-    );
-    assert_eq!(
-        NetworkApi::conn_remote_ip(&tunnel("udp://[2001:db8::1]:11010", None)),
-        Some("2001:db8::1".parse().unwrap())
-    );
-    assert_eq!(
-        NetworkApi::conn_remote_ip(&tunnel("wss://203.0.113.9:443/ws", None)),
-        Some("203.0.113.9".parse().unwrap())
-    );
-    assert_eq!(
-        NetworkApi::conn_remote_ip(&tunnel("wss://public.example.com/ws", None)),
-        None
-    );
-}
-
-#[test]
 fn node_public_ip_ignores_unusable_stun_addresses() {
     let node = MyNodeInfo {
         stun_info: Some(easytier::proto::common::StunInfo {

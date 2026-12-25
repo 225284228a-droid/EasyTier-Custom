@@ -231,8 +231,7 @@ pub(crate) fn node_public_ips(node: &MyNodeInfo) -> Vec<IpAddr> {
 }
 
 /// Public addresses, at most one per family with IPv4 first. STUN results
-/// are authoritative; `fallback` supplies addresses observed elsewhere, such
-/// as a node's declared public IPs or the peer end of a direct connection.
+/// are authoritative; `fallback` supplies a node's declared public IPs.
 pub(crate) fn public_ips(
     stun: Option<&StunInfo>,
     fallback: impl IntoIterator<Item = IpAddr>,
